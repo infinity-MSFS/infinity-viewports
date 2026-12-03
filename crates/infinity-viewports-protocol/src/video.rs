@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
 pub const VIDEO_MAGIC: u32 = u32::from_le_bytes(*b"INFV");

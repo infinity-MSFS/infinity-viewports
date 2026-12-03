@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Association {
     pub control: u64,

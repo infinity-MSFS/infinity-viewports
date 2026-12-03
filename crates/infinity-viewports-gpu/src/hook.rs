@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! D3D12 vtable-slot hook installation.
 //!
 //! We never patch code bytes. To hook a COM method we read the interface's

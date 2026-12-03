@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Creation of the host↔bridge shared-memory block, bridge side.
 //!
 //! The bridge creates the named file mapping (`Local\InfinityViewports.{pid}`,

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 use std::ffi::c_void;
 
 use infinity_viewports_protocol::{

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;

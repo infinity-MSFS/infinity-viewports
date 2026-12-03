@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ConfigSnapshot {

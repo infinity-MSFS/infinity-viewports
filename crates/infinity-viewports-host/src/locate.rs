@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::CloseHandle;

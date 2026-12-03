@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 use crate::seqlock::Seqlock;
 
 pub const CAMERA_MAGIC: u32 = u32::from_le_bytes(*b"ICAM");

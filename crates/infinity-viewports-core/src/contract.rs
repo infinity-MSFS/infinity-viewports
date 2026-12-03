@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 pub const BUILD_TIMESTAMP: u32 = 0x6AE8_C698;
 
 pub const INIT_DESCRIPTOR: u32 = 0x0121_50A0;

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 #[repr(C)]

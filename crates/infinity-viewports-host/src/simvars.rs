@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 /**
 * Shim to read a small list of simvars without bringing in the full infinity-rs SimConnect bindings
 */

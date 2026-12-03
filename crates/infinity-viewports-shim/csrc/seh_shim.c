@@ -1,4 +1,9 @@
 /*
+ * Copyright (c) 2026 Infinity Simulations LLC.
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
    we'll keep the shim minimal and as safe as possible here. Rust was giving me
    trouble catching Win32's structured exceptions so we can just wrap the call
    and report errors back to rust.

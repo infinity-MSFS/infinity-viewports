@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Nose-view cloud composite.
 //!
 //! Volumetric clouds are composited by a bind of three targets and no depth:

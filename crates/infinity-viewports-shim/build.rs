@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 fn main() {
     println!("cargo:rerun-if-changed=csrc/seh_shim.c");
     let target = std::env::var("TARGET").unwrap_or_default();

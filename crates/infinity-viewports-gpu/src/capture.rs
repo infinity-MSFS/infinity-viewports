@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! One-shot diagnostic capture and the copy helpers shared with the live stream.
 //!
 //! The **layer scan** copies every shader-readable render target of a given size

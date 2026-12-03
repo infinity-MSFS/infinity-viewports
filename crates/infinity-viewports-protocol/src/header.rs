@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::command::{COMMAND_RING_SLOTS, CommandSlot, ConfigSnapshot};

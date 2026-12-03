@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 use infinity_viewports_protocol::AircraftPose;
 
 const WGS84_A: f64 = 6_378_137.0;

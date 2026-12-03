@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 use crate::camera::AircraftPose;
 
 /// Accept a datum that sits this close to the pilot eye. The eye is not the

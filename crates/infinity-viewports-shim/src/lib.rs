@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 #![cfg_attr(not(all(windows, target_env = "msvc")), allow(unused))]
 
 #[cfg(all(windows, target_env = "msvc"))]

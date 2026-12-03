@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Infinity Simulations LLC.
+// SPDX-License-Identifier: MIT
+
 //! Bridge lifecycle and the service loop.
 //!
 //! `Bridge::start` creates the shared block and spawns a dedicated service
