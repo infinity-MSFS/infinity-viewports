@@ -1,6 +1,10 @@
 // Copyright (c) 2026 Infinity Simulations LLC.
 // SPDX-License-Identifier: MIT
 
+//! Addresses reviewed against one sim build. `discover` checks them when the
+//! core loads: a matching image uses these values, and any other image is
+//! searched. Structure field offsets below are not searched.
+
 pub const BUILD_TIMESTAMP: u32 = 0x6AE8_C698;
 
 pub const INIT_DESCRIPTOR: u32 = 0x0121_50A0;

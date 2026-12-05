@@ -3,8 +3,10 @@
 
 mod contract;
 mod control;
+mod discover;
 mod drive;
 mod mount;
+mod patterns;
 mod pose;
 
 use std::ffi::c_void;
@@ -31,7 +33,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PCWSTR;
 
-use contract::{MANAGER_UPDATE, MANAGER_UPDATE_SLOT, MANAGER_VTABLE, NOSE_HEIGHT, NOSE_WIDTH};
+use contract::{MANAGER_UPDATE_SLOT, NOSE_HEIGHT, NOSE_WIDTH};
 use drive::Driver;
 
 static MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -47,6 +49,9 @@ static RELEASE: AtomicU8 = AtomicU8::new(RELEASE_NONE);
 /// runs every frame; a sim stuck this long is not rendering the view either.
 const RELEASE_WAIT: Duration = Duration::from_secs(2);
 static DRIVER: Mutex<Option<Driver>> = Mutex::new(None);
+/// Vtable slot swapped by [`install`]. Unhook writes this address back; a
+/// discovered build does not use the recorded vtable RVA.
+static HOOK_SLOT: AtomicUsize = AtomicUsize::new(0);
 static LAST_LOG: Mutex<String> = Mutex::new(String::new());
 
 std::arch::global_asm!(
@@ -156,13 +161,18 @@ fn install() {
             return;
         }
     };
-    if let Err(err) = Driver::installable(base) {
-        log_line(&format!("refusing to hook: {err}"));
-        return;
-    }
-    let slot =
-        (base + MANAGER_VTABLE as usize + MANAGER_UPDATE_SLOT * size_of::<usize>()) as *mut usize;
-    let expected = base + MANAGER_UPDATE as usize;
+    let resolved = match discover::resolve(base, signature_path().as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            log_line(&format!("refusing to hook: {err}"));
+            return;
+        }
+    };
+    log_line(&resolved.how);
+    let slot = (base
+        + resolved.manager_vtable as usize
+        + MANAGER_UPDATE_SLOT * size_of::<usize>()) as *mut usize;
+    let expected = base + resolved.manager_update as usize;
     unsafe {
         NOSE_UPDATE_ORIGINAL = expected as u64;
         let mut old = PAGE_PROTECTION_FLAGS(0);
@@ -186,9 +196,10 @@ fn install() {
         let _ = VirtualProtect(slot.cast(), size_of::<usize>(), old, &mut restored);
         match swapped {
             Ok(_) => {
+                HOOK_SLOT.store(slot as usize, Ordering::Release);
                 match DRIVER.lock() {
-                    Ok(mut guard) => *guard = Some(Driver::new(base)),
-                    Err(poisoned) => *poisoned.into_inner() = Some(Driver::new(base)),
+                    Ok(mut guard) => *guard = Some(Driver::new(base, &resolved)),
+                    Err(poisoned) => *poisoned.into_inner() = Some(Driver::new(base, &resolved)),
                 }
                 log_line(&format!(
                     "hooked manager update at {expected:#x}; nose target {NOSE_WIDTH}x{NOSE_HEIGHT}"
@@ -216,16 +227,14 @@ fn teardown_event_name(pid: u32) -> String {
 }
 
 fn unhook() -> bool {
-    let base = match unsafe { GetModuleHandleW(None) } {
-        Ok(module) => module.0 as usize,
-        Err(_) => return false,
-    };
+    let slot = HOOK_SLOT.load(Ordering::Acquire) as *mut usize;
+    if slot.is_null() {
+        return false;
+    }
     let original = unsafe { core::ptr::addr_of!(NOSE_UPDATE_ORIGINAL).read() } as usize;
     if original == 0 {
         return false;
     }
-    let slot =
-        (base + MANAGER_VTABLE as usize + MANAGER_UPDATE_SLOT * size_of::<usize>()) as *mut usize;
     let thunk = nose_update_thunk as *const () as usize;
     let restored = unsafe {
         let mut old = PAGE_PROTECTION_FLAGS(0);
@@ -309,6 +318,12 @@ fn log_line(msg: &str) {
         return;
     };
     let _ = writeln!(file, "{msg}");
+}
+
+fn signature_path() -> Option<PathBuf> {
+    let mut path = log_path()?;
+    path.set_file_name("infinity_viewports_core.sig");
+    Some(path)
 }
 
 fn log_path() -> Option<PathBuf> {

@@ -91,6 +91,9 @@ const OWNER_GONE: Duration = Duration::from_secs(1);
 
 pub struct Driver {
     base: usize,
+    renderer_global: u32,
+    attach_child: u32,
+    detach_node: u32,
     fns: Fns,
     phase: Phase,
     /// Updates of the owning manager (or of any manager while none owns).
@@ -126,42 +129,23 @@ pub struct Driver {
 }
 
 impl Driver {
-    pub fn installable(base: usize) -> Result<(), String> {
-        if image_timestamp(base)? != BUILD_TIMESTAMP {
-            return Err(format!(
-                "image timestamp is not {BUILD_TIMESTAMP:#x}; refusing this contract"
-            ));
-        }
-        if !prologue_is(base, MANAGER_UPDATE, MANAGER_UPDATE_PROLOGUE)? {
-            return Err("manager_update prologue does not match this contract".into());
-        }
-        if !prologue_is(base, CREATE_ENTRY, CREATE_PROLOGUE)? {
-            return Err("create_entry prologue does not match this contract".into());
-        }
-        let slot = vtable_slot(base)?;
-        let expect = base + MANAGER_UPDATE as usize;
-        if slot != expect {
-            return Err(format!(
-                "manager vtable slot is {slot:#x}, contract expects {expect:#x}"
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn new(base: usize) -> Driver {
+    pub fn new(base: usize, resolved: &crate::discover::Resolved) -> Driver {
         Driver {
             base,
+            renderer_global: resolved.renderer_global,
+            attach_child: resolved.attach_child,
+            detach_node: resolved.detach_node,
             fns: Fns {
-                init: fn_at(base, INIT_DESCRIPTOR),
-                activate: fn_at(base, ACTIVATE_ENTRY),
-                create: fn_at(base, CREATE_ENTRY),
-                erase: fn_at(base, ERASE_ENTRY),
-                set_position: fn_at(base, SET_POSITION),
-                set_up: fn_at(base, SET_UP),
-                set_target: fn_at(base, SET_TARGET),
-                set_fov: fn_at(base, SET_FOV),
-                update_view: fn_at(base, UPDATE_VIEW),
-                refresh: fn_at(base, REFRESH_OUTPUT),
+                init: fn_at(base, resolved.init),
+                activate: fn_at(base, resolved.activate),
+                create: fn_at(base, resolved.create),
+                erase: fn_at(base, resolved.erase),
+                set_position: fn_at(base, resolved.set_position),
+                set_up: fn_at(base, resolved.set_up),
+                set_target: fn_at(base, resolved.set_target),
+                set_fov: fn_at(base, resolved.set_fov),
+                update_view: fn_at(base, resolved.update_view),
+                refresh: fn_at(base, resolved.refresh),
             },
             phase: Phase::Create,
             frame: 0,
@@ -185,7 +169,7 @@ impl Driver {
             ecef_map: None,
             published: None,
             share: Share::create(),
-            air: Mount::new(base),
+            air: Mount::new(base, resolved.attach_child, resolved.detach_node),
             pending_note: None,
         }
     }
@@ -358,7 +342,7 @@ impl Driver {
         self.stock_near = None;
         self.mount_note = None;
         self.mount_diag_done = false;
-        self.air = Mount::new(self.base);
+        self.air = Mount::new(self.base, self.attach_child, self.detach_node);
         self.published = None;
     }
 
@@ -386,7 +370,7 @@ impl Driver {
     }
 
     fn try_create(&mut self, manager: *mut c_void) -> Result<(), String> {
-        let Some(renderer) = read_global(self.base, RENDERER_GLOBAL)? else {
+        let Some(renderer) = read_global(self.base, self.renderer_global)? else {
             return Ok(());
         };
         if free_count(renderer)? == 0 {
@@ -462,7 +446,7 @@ impl Driver {
                 "entry {id:#x} view index {index} is outside the pool"
             ));
         }
-        let Some(renderer) = read_global(self.base, RENDERER_GLOBAL)? else {
+        let Some(renderer) = read_global(self.base, self.renderer_global)? else {
             self.phase = Phase::Ready {
                 id,
                 waits: waits + 1,
@@ -565,7 +549,16 @@ impl Driver {
         since: u64,
         suspect: u32,
     ) -> Result<(), String> {
-        let health = still_ours(self.base, manager as u64, id, view, node, camera, renderer);
+        let health = still_ours(
+            self.base,
+            self.renderer_global,
+            manager as u64,
+            id,
+            view,
+            node,
+            camera,
+            renderer,
+        );
         let suspect = match health {
             Ok(()) => 0,
             Err(why) if suspect + 1 >= SUSPECT_FRAMES => return Err(why),
@@ -610,7 +603,7 @@ impl Driver {
     }
 
     fn projection_dump(&self, our_view: u64, nose_camera: u64) -> String {
-        let Some(renderer) = read_global(self.base, RENDERER_GLOBAL).ok().flatten() else {
+        let Some(renderer) = read_global(self.base, self.renderer_global).ok().flatten() else {
             return "view dump: no renderer".into();
         };
         let Some((pilot_view, pilot_camera)) = pilot_pick(renderer, our_view).ok().flatten() else {
@@ -634,7 +627,7 @@ impl Driver {
     }
 
     fn apply_pose(&mut self, our_view: u64, node: u64, camera: u64) -> Result<(), String> {
-        let Some(renderer) = read_global(self.base, RENDERER_GLOBAL)? else {
+        let Some(renderer) = read_global(self.base, self.renderer_global)? else {
             return Ok(());
         };
         let Some((pilot_node, eye, look_at, look_up)) = pilot_pose(renderer, our_view)? else {
@@ -661,7 +654,7 @@ impl Driver {
         // shows as the nose jittering in the picture; it only checks the
         // model transform, and stands in when there is none.
         let frame = if on_aircraft {
-            self.air.frame_basis(pilot_node)
+            self.air.frame_basis(pilot_node, sim)
         } else {
             None
         };
@@ -674,7 +667,6 @@ impl Driver {
         } else {
             self.mount_diag_done = false;
         }
-        let agreed = frame.filter(|f| sim.is_none_or(|s| pose::bases_agree(f, &s)));
         let (basis, mounted) = if !on_aircraft {
             (
                 pose::basis_from_look(eye, look_at, look_up),
@@ -684,13 +676,21 @@ impl Driver {
                     note: "following the pilot view",
                 },
             )
-        } else if let Some(f) = agreed {
+        } else if let Some(f) = frame {
+            // The drawn airframe wins over the sim datum. The datum arrives
+            // late and sometimes not at all; following it is what leaves the
+            // camera behind the aircraft or a few dozen metres off the station.
+            let note = match sim {
+                Some(s) if !pose::bases_agree(&f, &s) => "on the aircraft model; sim pose lagged",
+                Some(_) => "on the aircraft model, same frame",
+                None => "on the aircraft model",
+            };
             (
                 Some(f),
                 Mounted {
                     applied: APPLIED_PLACED,
                     parented: 0,
-                    note: "on the aircraft model, same frame",
+                    note,
                 },
             )
         } else if let Some(s) = sim {
@@ -699,11 +699,7 @@ impl Driver {
                 Mounted {
                     applied: APPLIED_PLACED,
                     parented: 0,
-                    note: if frame.is_some() {
-                        "on the sim pose; the model transform disagreed with it"
-                    } else {
-                        "on the sim pose (no model transform; lags the frame)"
-                    },
+                    note: "on the sim pose (no model transform; lags the frame)",
                 },
             )
         } else {
@@ -1152,8 +1148,10 @@ fn retry_delay(failures: u32) -> u64 {
 /// Whether the live view is still the one we made: the entry still in the
 /// table and ready, on the same slot, bound to the same node and camera, in
 /// the same renderer. Otherwise, why not.
+#[allow(clippy::too_many_arguments)]
 fn still_ours(
     base: usize,
+    renderer_global: u32,
     manager: u64,
     id: u64,
     view: u64,
@@ -1161,7 +1159,7 @@ fn still_ours(
     camera: u64,
     renderer: u64,
 ) -> Result<(), String> {
-    if read_global(base, RENDERER_GLOBAL)? != Some(renderer) {
+    if read_global(base, renderer_global)? != Some(renderer) {
         return Err("the renderer was replaced".into());
     }
     let Some(entry) = find_entry(manager, id)? else {
@@ -1284,31 +1282,6 @@ fn read_f64x3(addr: u64) -> Result<[f64; 3], String> {
 fn read_global(base: usize, rva: u32) -> Result<Option<u64>, String> {
     let v = read_u64(base as u64 + rva as u64)?;
     Ok((v != 0).then_some(v))
-}
-
-fn image_timestamp(base: usize) -> Result<u32, String> {
-    let mut dos = [0u8; 0x40];
-    unsafe { guarded_read(&mut dos, base as *const u8).map_err(fault("pe header"))? };
-    if &dos[..2] != b"MZ" {
-        return Err("main image is not MZ".into());
-    }
-    let pe = u32::from_le_bytes(dos[0x3c..0x40].try_into().unwrap()) as usize;
-    let mut ts = [0u8; 4];
-    unsafe { guarded_read(&mut ts, (base + pe + 8) as *const u8).map_err(fault("pe timestamp"))? };
-    Ok(u32::from_le_bytes(ts))
-}
-
-fn prologue_is(base: usize, rva: u32, expect: &[u8]) -> Result<bool, String> {
-    let mut got = vec![0u8; expect.len()];
-    unsafe {
-        guarded_read(&mut got, (base + rva as usize) as *const u8).map_err(fault("prologue"))?
-    };
-    Ok(got == expect)
-}
-
-fn vtable_slot(base: usize) -> Result<usize, String> {
-    let addr = base as u64 + MANAGER_VTABLE as u64 + (MANAGER_UPDATE_SLOT * 8) as u64;
-    Ok(read_u64(addr)? as usize)
 }
 
 fn fn_at<T: Copy>(base: usize, rva: u32) -> T {

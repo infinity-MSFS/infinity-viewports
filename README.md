@@ -33,10 +33,15 @@ Both DLLs can be unloaded while the sim keeps running.
 
 ## Limitations
 
-- **Tied to one sim build.** The core calls engine functions at fixed offsets.
-  It checks the sim's build timestamp and refuses to hook any other version, so
-  a sim update breaks it until
-  [`contract.rs`](crates/infinity-viewports-core/src/contract.rs) is updated.
+- **A sim update that changes function bodies still needs a contract update.**
+  When the core loads it checks the build recorded in
+  [`contract.rs`](crates/infinity-viewports-core/src/contract.rs). A match uses
+  those addresses and saves the function bytes beside the DLL
+  (`infinity_viewports_core.sig`). A later build that only moves those
+  functions is found on inject. A build that changes the instruction bytes or
+  the camera object layout is refused, and the log names the symbol that
+  failed. Parenting is optional: if those two functions are not found, the
+  camera stays on its original parent.
 - **One view, fixed at 1024x576.** If DLSS or another setting changes the size
   the sim renders, frames stop and the bridge logs the sizes it saw instead.
 - **MSFS 2024 on Windows only.** MSFS 2020 is not supported.
