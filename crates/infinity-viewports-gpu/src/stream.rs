@@ -12,6 +12,13 @@
 //! triple-buffered seqlock. The stream marks its own frames (`slot_complete`):
 //! nothing here hooks `Present`.
 //!
+//! "Once the GPU has executed them" is checked, not assumed
+//! ([`crate::capture::Readback::filled`]): a frame is published when both of
+//! its copies have landed, which is [`LATENCY`] frames after it was recorded
+//! on a GPU that keeps up and up to [`RING`]` - 1` on one that does not.
+//! One the GPU has still not run by then is dropped, never published as
+//! whatever its buffers held before.
+//!
 //! Lock discipline matches [`crate::capture::record_scan_layer`]: the global
 //! mutex is held only to claim a layer and to store its result, never across a
 //! device call — holding it across `CreateCommittedResource` once convoyed every
@@ -22,9 +29,11 @@ use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use infinity_viewports_diag::{event, hot};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATES,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
@@ -34,12 +43,15 @@ use infinity_viewports_protocol::{
     VIDEO_LAYER_BYTES, VIDEO_MAGIC, VIDEO_SLOTS, VIDEO_VERSION, VideoBlock, VideoLayerDesc,
 };
 
-use crate::capture::{barrier, create_readback_buffer};
+use crate::capture::{Readback, Rows, barrier};
 
-/// Ring depth — must exceed the read-back latency so the slot being read is
-/// never the slot being recorded.
-const RING: usize = 4;
-/// Frame ticks to wait after recording before the sim's GPU has executed the copy.
+/// Ring depth: frames whose copies are kept before their slot is recorded
+/// into again. More than [`LATENCY`] + 1, so the slot being recorded is
+/// never one being read, and by as many frames as a late GPU is waited for.
+const RING: usize = 6;
+/// Frame ticks after recording before a frame is looked at: on a GPU that
+/// keeps up its copies have run by then. Kept even though the copies are
+/// checked: a copy is not known to land in one piece.
 const LATENCY: u64 = 3;
 /// Layer indices within a slot.
 const L_DEPTH: usize = 0;
@@ -62,6 +74,20 @@ struct RecMeta {
     row_bytes: u32,
 }
 
+impl RecMeta {
+    fn rows(&self) -> Rows {
+        Rows {
+            pitch: self.row_pitch,
+            bytes: self.row_bytes,
+            count: self.h,
+        }
+    }
+}
+
+/// One frame's recorded layers, depth then colour, each with the buffer its
+/// copy fills.
+type Recorded = [(Readback, RecMeta); NLAYERS];
+
 struct StreamState {
     on: bool,
     /// `*mut VideoBlock` as usize (raw pointer isn't `Send`).
@@ -71,8 +97,11 @@ struct StreamState {
     /// Which colour RT to stream: DXGI format + which occurrence this frame.
     color_fmt: u32,
     color_occ: u32,
+    /// Which start of the stream this is: a tick that began under another
+    /// one leaves its counters alone.
+    run: u64,
     /// Persistent readback buffers, indexed `slot*NLAYERS + layer`.
-    bufs: Vec<Option<ID3D12Resource>>,
+    bufs: Vec<Option<Readback>>,
     /// Recorded metadata this round (None until recorded).
     rec: Vec<Option<RecMeta>>,
     /// A layer claimed (being recorded) but not yet stored.
@@ -85,6 +114,12 @@ struct StreamState {
     color_seen: u32,
     /// Frames published to the mapping (diagnostics).
     published: u64,
+    /// The newest frame published: an older one is never published after.
+    newest: Option<u64>,
+    /// Times a frame's turn came and the GPU had not run its copies.
+    late: u64,
+    /// Frames the GPU had still not run when their slot was needed again.
+    dropped: u64,
 }
 
 impl StreamState {
@@ -94,6 +129,7 @@ impl StreamState {
             video: 0,
             w: 0,
             h: 0,
+            run: 0,
             color_fmt: 26,
             color_occ: 0,
             bufs: Vec::new(),
@@ -103,7 +139,23 @@ impl StreamState {
             cur: 0,
             color_seen: 0,
             published: 0,
+            newest: None,
+            late: 0,
+            dropped: 0,
         }
+    }
+
+    /// Frame `frame`'s layers, when its slot still holds them all.
+    fn recorded(&self, frame: u64) -> Option<Recorded> {
+        let slot = (frame % RING as u64) as usize;
+        if self.frame_of.get(slot) != Some(&frame) {
+            return None;
+        }
+        let layer = |li: usize| {
+            let idx = slot * NLAYERS + li;
+            Some((self.bufs.get(idx)?.clone()?, (*self.rec.get(idx)?)?))
+        };
+        Some([layer(L_DEPTH)?, layer(L_COLOR)?])
     }
 }
 
@@ -113,12 +165,12 @@ static STREAM: Mutex<StreamState> = Mutex::new(StreamState::idle());
 static STREAM_ON: AtomicBool = AtomicBool::new(false);
 
 /// Read-back rings retired by a size change. Never released: the sim's
-/// command lists copy into them up to [`RING`] frames after recording, with
-/// no fence of ours to say when the GPU is done, and a buffer freed under a
-/// pending copy hangs the device (`DXGI_ERROR_DEVICE_HUNG`). A few MB per
-/// size change, and the bridge leaks its GPU objects at unload for the same
+/// command lists copy into them some frames after recording, with no fence
+/// of ours to say when the GPU is done, and a buffer freed under a pending
+/// copy hangs the device (`DXGI_ERROR_DEVICE_HUNG`). A few MB per size
+/// change, and the bridge leaks its GPU objects at unload for the same
 /// reason.
-static RETIRED: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<Vec<Readback>> = Mutex::new(Vec::new());
 
 /// Start streaming `width`×`height` into the `VideoBlock` at `video_ptr`.
 /// `video_ptr` must point to a mapped, zero-filled `VideoBlock` that outlives the
@@ -126,18 +178,19 @@ static RETIRED: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
 ///
 /// A restart at the same size reuses the read-back ring of the last stream.
 pub fn start_stream(video_ptr: usize, width: u32, height: u32) {
-    // Latches left from before an idle spell describe command lists that
-    // have since been reset without the hooks watching: drop them before
-    // the hooks wake up.
-    crate::cloud::reset_lists();
+    // What the hooks remember from before an idle spell is about command
+    // lists that have since been reset without them watching: dropped
+    // before they wake up.
+    crate::hook::wake();
     let Ok(mut st) = STREAM.lock() else { return };
     let mut bufs = std::mem::take(&mut st.bufs);
     if width != st.w || height != st.h || bufs.len() != RING * NLAYERS {
         retire(&mut bufs);
         bufs = (0..RING * NLAYERS).map(|_| None).collect();
     }
-    let (color_fmt, color_occ) = (st.color_fmt, st.color_occ);
+    let (color_fmt, color_occ, run) = (st.color_fmt, st.color_occ, st.run);
     *st = StreamState::idle();
+    st.run = run + 1;
     st.color_fmt = color_fmt;
     st.color_occ = color_occ;
     st.on = true;
@@ -162,6 +215,7 @@ pub fn start_stream(video_ptr: usize, width: u32, height: u32) {
             vb.header.seq.store(0, Ordering::Release);
         }
     }
+    event!("stream on: {width}x{height} into {video_ptr:#x}");
     // Last, with the state complete: this is what wakes the hooks.
     STREAM_ON.store(true, Ordering::Release);
 }
@@ -171,6 +225,14 @@ pub fn start_stream(video_ptr: usize, width: u32, height: u32) {
 /// still be in flight on the GPU (see [`RETIRED`]).
 pub fn stop_stream() {
     if let Ok(mut st) = STREAM.lock() {
+        if st.on {
+            event!(
+                "stream off after {} frames ({} read late, {} dropped)",
+                st.published,
+                st.late,
+                st.dropped
+            );
+        }
         st.on = false;
         STREAM_ON.store(false, Ordering::Release);
         st.video = 0;
@@ -179,8 +241,8 @@ pub fn stop_stream() {
     }
 }
 
-fn retire(bufs: &mut Vec<Option<ID3D12Resource>>) {
-    let old: Vec<ID3D12Resource> = bufs.drain(..).flatten().collect();
+fn retire(bufs: &mut Vec<Option<Readback>>) {
+    let old: Vec<Readback> = bufs.drain(..).flatten().collect();
     if old.is_empty() {
         return;
     }
@@ -261,6 +323,30 @@ pub fn published_frames() -> u64 {
     STREAM.lock().map(|s| s.published).unwrap_or(0)
 }
 
+/// How the sim's GPU has kept up with this stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lag {
+    /// Times a frame's turn to be published came and the GPU had not run
+    /// its copies yet. Such a frame is published a tick or two later, so
+    /// many of these mean a picture further behind the sim, not a broken
+    /// one.
+    pub late: u64,
+    /// Frames the GPU had still not run when their buffers were needed
+    /// again: never published.
+    pub dropped: u64,
+}
+
+/// [`Lag`] since the stream started.
+pub fn lag() -> Lag {
+    STREAM
+        .lock()
+        .map(|s| Lag {
+            late: s.late,
+            dropped: s.dropped,
+        })
+        .unwrap_or_default()
+}
+
 /// If this readable resource is a layer we're streaming and not yet captured
 /// this frame, record a copy into the sim's command list `cmdlist`.
 ///
@@ -320,6 +406,7 @@ pub unsafe fn record_stream_layer(
             cmdlist,
             resource,
             desc,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATES(state_after_raw as i32),
             existing,
             role,
@@ -373,14 +460,18 @@ fn slot_complete(st: &StreamState, slot: usize) -> bool {
 
 /// Record a copy of `resource` into `cmdlist`, reusing `existing` readback buffer
 /// if present (else creating one). Returns the buffer (to cache) and metadata.
+///
+/// `state_now` is the state `subresource` (subresource 0, or every one) is
+/// in at this point of the list; the copy leaves it there.
 unsafe fn record_into(
     cmdlist: *mut c_void,
     resource: &ID3D12Resource,
     desc: &D3D12_RESOURCE_DESC,
-    state_after: D3D12_RESOURCE_STATES,
-    existing: Option<ID3D12Resource>,
+    subresource: u32,
+    state_now: D3D12_RESOURCE_STATES,
+    existing: Option<Readback>,
     role: u32,
-) -> Result<(ID3D12Resource, RecMeta), String> {
+) -> Result<(Readback, RecMeta), String> {
     unsafe {
         let mut dev: Option<ID3D12Device> = None;
         resource
@@ -400,20 +491,49 @@ unsafe fn record_into(
             Some(&mut row_bytes),
             Some(&mut total),
         );
-        if (row_bytes as usize) * (desc.Height as usize) > VIDEO_LAYER_BYTES {
+        // `total` is what the copy writes into the read-back buffer (padded
+        // rows; all ones when the texture cannot be copied at all), and the
+        // tight rows are what goes into the video mapping. Past either end
+        // the copy is an invalid command or the publish an overrun.
+        if total > VIDEO_LAYER_BYTES as u64
+            || row_bytes.saturating_mul(u64::from(desc.Height)) > VIDEO_LAYER_BYTES as u64
+        {
             return Err("layer exceeds stream slot".into());
+        }
+        if !crate::device::alive(&device) {
+            return Err("the device was removed".into());
         }
         let readback = match existing {
             Some(b) => b,
-            None => create_readback_buffer(&device, VIDEO_LAYER_BYTES as u64)?,
+            None => Readback::create(&device, VIDEO_LAYER_BYTES as u64)?,
         };
+        let meta = RecMeta {
+            role,
+            fmt: desc.Format.0 as u32,
+            w: desc.Width as u32,
+            h: desc.Height,
+            row_pitch: fp.Footprint.RowPitch,
+            row_bytes: row_bytes as u32,
+        };
+        // Until the copy below has run, the buffer says so.
+        readback.mark_pending(meta.rows());
         let list =
             ID3D12GraphicsCommandList::from_raw_borrowed(&cmdlist).ok_or("null command list")?;
 
+        // The last of these before a device removal names the copy the GPU
+        // was given.
+        hot!(
+            "stream: copy role {role} {:#x} (fmt {}) from state {:#x} on list {:#x}",
+            resource.as_raw() as usize,
+            desc.Format.0,
+            state_now.0,
+            cmdlist as usize
+        );
         barrier(
             list,
             resource,
-            state_after,
+            subresource,
+            state_now,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         );
         let src = D3D12_TEXTURE_COPY_LOCATION {
@@ -424,7 +544,7 @@ unsafe fn record_into(
             },
         };
         let dst = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: ManuallyDrop::new(Some(readback.clone())),
+            pResource: ManuallyDrop::new(Some(readback.resource().clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: fp,
@@ -436,18 +556,10 @@ unsafe fn record_into(
         barrier(
             list,
             resource,
+            subresource,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
-            state_after,
+            state_now,
         );
-
-        let meta = RecMeta {
-            role,
-            fmt: desc.Format.0 as u32,
-            w: desc.Width as u32,
-            h: desc.Height,
-            row_pitch: fp.Footprint.RowPitch,
-            row_bytes: row_bytes as u32,
-        };
         Ok((readback, meta))
     }
 }
@@ -476,6 +588,15 @@ pub unsafe fn record_merged_color(
     if desc.Width as u32 != width || desc.Height != height {
         return false;
     }
+    // The pass drew into mip 0, and that is all `state_now` is known for.
+    // On a texture with more subresources only that one is transitioned;
+    // on one without, naming all of them is the same thing, written the way
+    // every other copy here writes it.
+    let subresource = if desc.MipLevels <= 1 && desc.DepthOrArraySize <= 1 {
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES
+    } else {
+        0
+    };
     let (slot, existing) = {
         let Ok(mut st) = STREAM.lock() else {
             return false;
@@ -497,6 +618,7 @@ pub unsafe fn record_merged_color(
             cmdlist,
             res,
             &desc,
+            subresource,
             D3D12_RESOURCE_STATES(state_now as i32),
             existing,
             ROLE_COLOR,
@@ -539,40 +661,24 @@ pub unsafe fn record_merged_color(
     stored
 }
 
-/// Called once per frame tick (from `capture::tick`). Reads back the slot
-/// recorded `LATENCY` frames ago, publishes it to the mapping, then rotates the
-/// ring to a fresh slot for the next frame's barriers.
+/// Called once per frame tick (from `capture::tick`). Publishes the newest
+/// recorded frame the GPU has finished, of those old enough to look at, then
+/// rotates the ring to a fresh slot for the next frame's barriers.
 pub unsafe fn stream_tick(frame: u64) {
-    // Snapshot what to publish under the lock, then do the heavy map/copy after
-    // releasing it so barrier-hook threads are never blocked on the copy.
-    let publish: Option<(usize, Vec<(ID3D12Resource, RecMeta)>)> = {
+    // Under the lock, only what to look at: the frames from `LATENCY` ticks
+    // old to the oldest whose slot is still theirs, newest first, and none
+    // older than what is already out. Reading their buffers is done after
+    // releasing it, so barrier-hook threads are never blocked on the copy.
+    let (run, video, mut waiting) = {
         let Ok(mut st) = STREAM.lock() else { return };
         if !st.on {
             return;
         }
-        let out = if frame >= LATENCY {
-            let rf = frame - LATENCY;
-            let rslot = (rf % RING as u64) as usize;
-            if st.frame_of[rslot] == rf {
-                let d = st.rec[rslot * NLAYERS + L_DEPTH];
-                let c = st.rec[rslot * NLAYERS + L_COLOR];
-                match (d, c) {
-                    (Some(dm), Some(cm)) => {
-                        let db = st.bufs[rslot * NLAYERS + L_DEPTH].clone();
-                        let cb = st.bufs[rslot * NLAYERS + L_COLOR].clone();
-                        match (db, cb) {
-                            (Some(db), Some(cb)) => Some((st.video, vec![(db, dm), (cb, cm)])),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let waiting: Vec<(u64, Recorded)> = (LATENCY..RING as u64)
+            .map_while(|age| frame.checked_sub(age))
+            .take_while(|rf| st.newest.is_none_or(|newest| *rf > newest))
+            .filter_map(|rf| Some((rf, st.recorded(rf)?)))
+            .collect();
         // Rotate: this frame's barriers record into a fresh slot.
         let cur = (frame % RING as u64) as usize;
         st.cur = cur;
@@ -582,20 +688,43 @@ pub unsafe fn stream_tick(frame: u64) {
             st.claimed[cur * NLAYERS + li] = false;
         }
         st.color_seen = 0;
-        if out.is_some() {
-            st.published += 1;
-        }
-        out
+        (st.run, st.video, waiting)
     };
 
-    if let Some((video, layers)) = publish {
-        unsafe { write_frame(video, &layers) };
+    // The newest of them whose copies have both landed.
+    let ready = waiting.iter().position(|(_, layers)| {
+        layers
+            .iter()
+            // SAFETY: each buffer holds the copy its metadata describes.
+            .all(|(buf, meta)| unsafe { buf.filled(meta.rows()) })
+    });
+    // The oldest one's slot is the next to be recorded into: this was its
+    // last tick.
+    let oldest = frame.checked_sub(RING as u64 - 1);
+    let dropped = ready.is_none() && waiting.last().is_some_and(|(rf, _)| Some(*rf) == oldest);
+    let late = ready.unwrap_or(waiting.len()) as u64;
+    let published = ready.map(|at| waiting.swap_remove(at));
+    if let Some((_, layers)) = &published {
+        unsafe { write_frame(video, layers) };
+    }
+    if published.is_none() && late == 0 {
+        return;
+    }
+    let Ok(mut st) = STREAM.lock() else { return };
+    if st.run != run {
+        return;
+    }
+    st.late += late;
+    st.dropped += u64::from(dropped);
+    if let Some((rf, _)) = published {
+        st.published += 1;
+        st.newest = Some(rf);
     }
 }
 
-/// Map each recorded layer, strip the read-back row padding, and write one frame
+/// Strip the read-back row padding of each recorded layer and write one frame
 /// into the next slot of the `VideoBlock`, then release it via `seq`.
-unsafe fn write_frame(video: usize, layers: &[(ID3D12Resource, RecMeta)]) {
+unsafe fn write_frame(video: usize, layers: &[(Readback, RecMeta)]) {
     if video == 0 {
         return;
     }
@@ -606,21 +735,10 @@ unsafe fn write_frame(video: usize, layers: &[(ID3D12Resource, RecMeta)]) {
         for (i, (buf, meta)) in layers.iter().enumerate() {
             let offset = i * VIDEO_LAYER_BYTES;
             let dst = core::ptr::addr_of_mut!((*base).slots[wslot]) as *mut u8;
-            let (h, pitch, rowb) = (
-                meta.h as usize,
-                meta.row_pitch as usize,
-                meta.row_bytes as usize,
-            );
-            let mut ptr: *mut c_void = std::ptr::null_mut();
-            if buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
-                continue;
-            }
+            let (h, rowb) = (meta.h as usize, meta.row_bytes as usize);
             for y in 0..h {
-                let srow = (ptr as *const u8).add(y * pitch);
-                let drow = dst.add(offset + y * rowb);
-                std::ptr::copy_nonoverlapping(srow, drow, rowb);
+                buf.copy_row(meta.rows(), y, dst.add(offset + y * rowb));
             }
-            buf.Unmap(0, None);
             let desc = VideoLayerDesc {
                 role: meta.role,
                 format: meta.fmt,

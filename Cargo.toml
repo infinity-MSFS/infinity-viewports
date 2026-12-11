@@ -5,6 +5,7 @@
 resolver = "3"
 members = [
     "crates/infinity-viewports-protocol",
+    "crates/infinity-viewports-diag",
     "crates/infinity-viewports-gpu",
     "crates/infinity-viewports-host",
     "crates/infinity-viewports-bridge",
@@ -25,13 +26,23 @@ infinity-viewports-protocol = { path = "crates/infinity-viewports-protocol" }
 infinity-viewports-gpu = { path = "crates/infinity-viewports-gpu" }
 infinity-viewports-host = { path = "crates/infinity-viewports-host" }
 infinity-viewports-shim = { path = "crates/infinity-viewports-shim" }
+infinity-viewports-diag = { path = "crates/infinity-viewports-diag" }
 
 serde = { version = "1.0", features = ["derive"] }
 windows = "0.62"
 cc = "1.2"
 
+# `panic = "unwind"` is the default, and is written out so that it is not
+# changed (for a smaller DLL, say) without this being read first. The core
+# and the bridge run inside the sim and catch their own panics, to stop and
+# leave the sim running; with "abort" a panic of theirs ends the sim. Both
+# refuse to compile that way.
+[profile.release]
+panic = "unwind"
+
 [profile.dev]
 opt-level = 1
+panic = "unwind"
 
 [profile.dev.package."*"]
 opt-level = 3

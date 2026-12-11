@@ -12,6 +12,7 @@ authors.workspace = true
 
 [dependencies]
 infinity-viewports-protocol.workspace = true
+infinity-viewports-diag.workspace = true
 
 [dependencies.windows]
 workspace = true
@@ -27,3 +28,8 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
 ]
+
+# The fake-sim test renders with a pixel shader.
+[dev-dependencies.windows]
+workspace = true
+features = ["Win32_Graphics_Direct3D_Fxc"]

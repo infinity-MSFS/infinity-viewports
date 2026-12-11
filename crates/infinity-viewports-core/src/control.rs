@@ -1,21 +1,38 @@
 // Copyright (c) 2026 Infinity Simulations LLC.
 // SPDX-License-Identifier: MIT
 
+//! The core's side of the two blocks it shares with the host: the camera
+//! block (the host's settings in, the view's status out) and the aircraft
+//! pose.
+
 use std::iter::once;
 
 use infinity_viewports_protocol::{
     AircraftPose, CameraBlock, CameraControl, CameraStatus, PoseBlock,
 };
-use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::core::PCWSTR;
 
+/// One mapped block: the section handle and the view, as addresses.
+struct Mapping {
+    section: usize,
+    view: usize,
+}
+
+/// The blocks, mapped for as long as this lives.
+///
+/// They are given back when it drops, so a core that unloads leaves no
+/// handle behind. With the host's own handle closed too (it closes it
+/// before asking for the unload) the block then goes, and the next core
+/// starts from an empty status rather than the last one's "stopped".
 pub struct Share {
-    ptr: usize,
-    pose: usize,
+    camera: Option<Mapping>,
+    pose: Option<Mapping>,
     last: CameraControl,
 }
 
@@ -23,19 +40,15 @@ unsafe impl Send for Share {}
 
 impl Share {
     pub fn create() -> Share {
-        let ptr = open_mapping(
-            infinity_viewports_protocol::camera_block_name,
-            CameraBlock::SIZE,
-        )
-        .unwrap_or(0);
-        let pose = open_mapping(
-            infinity_viewports_protocol::pose_block_name,
-            PoseBlock::SIZE,
-        )
-        .unwrap_or(0);
         Share {
-            ptr,
-            pose,
+            camera: open_mapping(
+                infinity_viewports_protocol::camera_block_name,
+                CameraBlock::SIZE,
+            ),
+            pose: open_mapping(
+                infinity_viewports_protocol::pose_block_name,
+                PoseBlock::SIZE,
+            ),
             last: CameraControl::stock(),
         }
     }
@@ -55,10 +68,10 @@ impl Share {
     }
 
     pub fn read_pose(&self) -> AircraftPose {
-        if self.pose == 0 {
+        let Some(pose) = &self.pose else {
             return AircraftPose::absent();
-        }
-        let block = self.pose as *const PoseBlock;
+        };
+        let block = pose.view as *const PoseBlock;
         unsafe {
             let payload = core::ptr::addr_of!((*block).pose);
             (*block)
@@ -79,11 +92,24 @@ impl Share {
     }
 
     fn block(&self) -> Option<*mut CameraBlock> {
-        (self.ptr != 0).then_some(self.ptr as *mut CameraBlock)
+        self.camera.as_ref().map(|m| m.view as *mut CameraBlock)
     }
 }
 
-fn open_mapping(name_of: fn(u32, &mut [u8]) -> Option<usize>, size: u32) -> Option<usize> {
+impl Drop for Share {
+    fn drop(&mut self) {
+        for mapping in [self.camera.take(), self.pose.take()].into_iter().flatten() {
+            unsafe {
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: mapping.view as *mut _,
+                });
+                let _ = CloseHandle(HANDLE(mapping.section as *mut _));
+            }
+        }
+    }
+}
+
+fn open_mapping(name_of: fn(u32, &mut [u8]) -> Option<usize>, size: u32) -> Option<Mapping> {
     let pid = unsafe { GetCurrentProcessId() };
     let mut name_buf = [0u8; 80];
     let n = name_of(pid, &mut name_buf)?;
@@ -93,7 +119,7 @@ fn open_mapping(name_of: fn(u32, &mut [u8]) -> Option<usize>, size: u32) -> Opti
         .chain(once(0))
         .collect();
     unsafe {
-        let handle = CreateFileMappingW(
+        let section = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
             None,
             PAGE_READWRITE,
@@ -102,10 +128,14 @@ fn open_mapping(name_of: fn(u32, &mut [u8]) -> Option<usize>, size: u32) -> Opti
             PCWSTR(wide.as_ptr()),
         )
         .ok()?;
-        let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size as usize);
+        let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size as usize);
         if view.Value.is_null() {
+            let _ = CloseHandle(section);
             return None;
         }
-        Some(view.Value as usize)
+        Some(Mapping {
+            section: section.0 as usize,
+            view: view.Value as usize,
+        })
     }
 }

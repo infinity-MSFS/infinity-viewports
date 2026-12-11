@@ -8,16 +8,24 @@
 //! viewport's targets are identified (which RT is lit colour, depth, normals…)
 //! before the stream is pointed at them. Copies are recorded into the sim's own
 //! command list at the barrier where the target becomes readable, with balanced
-//! transitions, and read back a few presents later.
+//! transitions, and read back a few frames later.
 //!
-//! [`tick`] runs once per present and also drives [`crate::stream`].
+//! Nothing here can ask the sim's GPU whether it has run a copy: that takes
+//! a fence on the sim's command queue, which the hooks never touch. So a
+//! read-back buffer is marked before its copy is recorded
+//! ([`Readback::mark_pending`]) and read only once the copy has written over
+//! the marks ([`Readback::filled`]); the wait of a few frames is the
+//! shortest a copy is given, not a promise that it ran.
+//!
+//! [`tick`] runs once per frame and also drives [`crate::stream`].
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use infinity_viewports_diag::hot;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
@@ -33,19 +41,161 @@ use windows::core::Interface;
 
 /// Result of the last scan, for the service thread to log.
 static DUMP_RESULT: Mutex<Option<String>> = Mutex::new(None);
-/// Our own present counter; readbacks are read a few frames after the copy was
-/// recorded, by when the sim's GPU has certainly executed it.
+/// Our own frame counter; readbacks are read a few frames after the copy was
+/// recorded, by when the sim's GPU has normally executed it.
 static CAPTURE_FRAME: AtomicU64 = AtomicU64::new(0);
-/// Frames to wait after recording before reading back.
+/// Frames to wait after recording before looking at a scan's read-backs.
 const READBACK_LATENCY: u64 = 3;
+/// Frames more a scan waits for copies the GPU has not run by then, before
+/// it is written without them.
+const SCAN_PATIENCE: u64 = 40;
+
+/// Where a copied texture's rows lie in its read-back buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct Rows {
+    /// Bytes from one row's start to the next (the GPU pads rows).
+    pub pitch: u32,
+    /// Bytes of a row that are the texture's.
+    pub bytes: u32,
+    pub count: u32,
+}
+
+/// A read-back buffer, mapped for as long as it lives.
+#[derive(Clone)]
+pub(crate) struct Readback {
+    buf: ID3D12Resource,
+    /// Where it is mapped: good until the last reference to `buf` goes.
+    base: usize,
+}
+
+/// What [`Readback::mark_pending`] leaves where a copy's first and last
+/// bytes will land. Read as the stream's formats, each half is a NaN no
+/// renderer writes: a signalling one as R32_FLOAT, and one in every channel
+/// of R11G11B10_FLOAT with mantissas no hardware picks. In any other
+/// format they are sixteen bytes a picture would have to match by chance.
+const NOT_RUN_HEAD: [u8; 8] = [0xD5, 0x57, 0xBF, 0xFF, 0xEA, 0xAF, 0xBE, 0xFF];
+const NOT_RUN_TAIL: [u8; 8] = [0xEA, 0xAF, 0xBE, 0xFF, 0xD5, 0x57, 0xBF, 0xFF];
+
+impl Readback {
+    /// A buffer of `size` bytes on `device`, in COPY_DEST state, mapped.
+    pub(crate) unsafe fn create(device: &ID3D12Device, size: u64) -> Result<Readback, String> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT(0),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: Default::default(),
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut res,
+                )
+                .map_err(|e| format!("CreateCommittedResource(readback): {e}"))?;
+        }
+        let buf = res.ok_or("readback resource is null")?;
+        // Mapped once and left so: a buffer on a CPU-readable heap may stay
+        // mapped while the GPU writes it, and what the GPU wrote is there
+        // to read without mapping again.
+        let mut base: *mut c_void = std::ptr::null_mut();
+        unsafe { buf.Map(0, None, Some(&mut base)) }.map_err(|e| format!("Map(readback): {e}"))?;
+        if base.is_null() {
+            return Err("the readback buffer mapped to nothing".into());
+        }
+        Ok(Readback {
+            buf,
+            base: base as usize,
+        })
+    }
+
+    pub(crate) fn resource(&self) -> &ID3D12Resource {
+        &self.buf
+    }
+
+    /// Where the two marks of a copy laid out as `rows` go (the start of
+    /// its first row, the end of its last) and how long each is. `None`
+    /// for a copy of nothing.
+    fn marks(rows: Rows) -> Option<(usize, usize, usize)> {
+        if rows.count == 0 || rows.bytes == 0 {
+            return None;
+        }
+        let len = (rows.bytes as usize).min(NOT_RUN_HEAD.len());
+        let last_row = (rows.count as usize - 1) * rows.pitch as usize;
+        Some((0, last_row + rows.bytes as usize - len, len))
+    }
+
+    /// Marks the buffer as not yet filled by the copy laid out as `rows`
+    /// that is about to be recorded into it.
+    ///
+    /// # Safety
+    /// The buffer holds at least what that copy writes.
+    pub(crate) unsafe fn mark_pending(&self, rows: Rows) {
+        let Some((head, tail, len)) = Self::marks(rows) else {
+            return;
+        };
+        let base = self.base as *mut u8;
+        // The tail last: on a copy so small that the two overlap, it is
+        // the tail's bytes that `filled` then finds.
+        unsafe {
+            std::ptr::copy_nonoverlapping(NOT_RUN_HEAD.as_ptr(), base.add(head), len);
+            std::ptr::copy_nonoverlapping(NOT_RUN_TAIL.as_ptr(), base.add(tail), len);
+        }
+    }
+
+    /// Whether the GPU has run the copy recorded after
+    /// [`mark_pending`](Self::mark_pending): both marks are written over.
+    ///
+    /// # Safety
+    /// As for `mark_pending`, with the same `rows`.
+    pub(crate) unsafe fn filled(&self, rows: Rows) -> bool {
+        let Some((head, tail, len)) = Self::marks(rows) else {
+            return true;
+        };
+        let base = self.base as *const u8;
+        let at = |offset: usize| {
+            let mut got = [0u8; NOT_RUN_HEAD.len()];
+            // Copied out, not borrowed: the GPU may be writing it.
+            unsafe { std::ptr::copy_nonoverlapping(base.add(offset), got.as_mut_ptr(), len) };
+            got
+        };
+        at(head)[..len] != NOT_RUN_HEAD[..len] && at(tail)[..len] != NOT_RUN_TAIL[..len]
+    }
+
+    /// Copies row `y` of a copy laid out as `rows` to `dst`, without the
+    /// padding.
+    ///
+    /// # Safety
+    /// As for `mark_pending`, `y` below `rows.count`, and `dst` good for
+    /// `rows.bytes` bytes.
+    pub(crate) unsafe fn copy_row(&self, rows: Rows, y: usize, dst: *mut u8) {
+        let src = (self.base as *const u8).wrapping_add(y * rows.pitch as usize);
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, rows.bytes as usize) };
+    }
+}
 
 /// A recorded layer awaiting read-back.
 struct LayerReadback {
-    buf: ID3D12Resource,
-    row_pitch: u32, // readback stride (GPU padded)
-    row_bytes: u32, // tight bytes per row (padding stripped on read-back)
+    buf: Readback,
+    rows: Rows,
     w: u32,
-    h: u32,
     format: u32,
     role: u32,
 }
@@ -74,6 +224,12 @@ const SCAN_WINDOW: u64 = 2;
 
 /// Request a one-shot scan of every readable RT at `width`×`height`.
 pub fn request_layer_scan(path: String, width: u32, height: u32) {
+    // A scan wakes the hooks as a stream does (`crate::hook::active`), and
+    // what they remember from before they went idle is about command lists
+    // that have since been reset unseen.
+    if !crate::stream::stream_active() {
+        crate::hook::wake();
+    }
     if let Ok(mut g) = SCAN_JOB.lock() {
         *g = Some(ScanJob {
             path,
@@ -179,13 +335,33 @@ unsafe fn record_layer_inner(
             Some(&mut row_bytes),
             Some(&mut total),
         );
-        let readback = create_readback_buffer(&device, total)?;
+        if total == u64::MAX {
+            return Err("the texture has no copyable footprint".into());
+        }
+        if !crate::device::alive(&device) {
+            return Err("the device was removed".into());
+        }
+        let rows = Rows {
+            pitch: fp.Footprint.RowPitch,
+            bytes: row_bytes as u32,
+            count: desc.Height,
+        };
+        let readback = Readback::create(&device, total)?;
+        readback.mark_pending(rows);
         let list =
             ID3D12GraphicsCommandList::from_raw_borrowed(&cmdlist).ok_or("null command list")?;
 
+        hot!(
+            "scan: copy {:#x} (fmt {}) from state {:#x} on list {:#x}",
+            resource.as_raw() as usize,
+            desc.Format.0,
+            state_after.0,
+            cmdlist as usize
+        );
         barrier(
             list,
             resource,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             state_after,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         );
@@ -197,7 +373,7 @@ unsafe fn record_layer_inner(
             },
         };
         let dst = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: ManuallyDrop::new(Some(readback.clone())),
+            pResource: ManuallyDrop::new(Some(readback.resource().clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                 PlacedFootprint: fp,
@@ -209,25 +385,59 @@ unsafe fn record_layer_inner(
         barrier(
             list,
             resource,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
             state_after,
         );
 
         Ok(LayerReadback {
             buf: readback,
-            row_pitch: fp.Footprint.RowPitch,
-            row_bytes: row_bytes as u32,
+            rows,
             w: desc.Width as u32,
-            h: desc.Height,
             format: desc.Format.0 as u32,
             role,
         })
     }
 }
 
-/// One tick at a time: a tick maps read-back buffers and writes the video
-/// mapping, which has a single writer.
-static TICKING: AtomicBool = AtomicBool::new(false);
+/// Work one thread does at a time, done once more when it was asked for
+/// while it ran.
+///
+/// Whoever asks meanwhile does not wait (it is a render thread, inside a
+/// hook) and is not forgotten either: the thread at work goes round again
+/// before it leaves, and that round starts after everyone who asked.
+struct Turns(AtomicU32);
+
+impl Turns {
+    const fn new() -> Turns {
+        Turns(AtomicU32::new(0))
+    }
+
+    fn run(&self, mut work: impl FnMut()) {
+        // 0: nobody is at work. 1: someone is. More: and was asked again.
+        if self.0.fetch_add(1, Ordering::AcqRel) != 0 {
+            return;
+        }
+        loop {
+            work();
+            if self
+                .0
+                .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+            // However many asked, one more round serves them all.
+            self.0.store(1, Ordering::Release);
+        }
+    }
+}
+
+/// One tick at a time: a tick reads the read-back buffers and writes the
+/// video mapping, which has a single writer. And none lost: the stream's
+/// only tick is the one asked for as a frame's slot fills, and a full slot
+/// whose tick never ran is not filled, and so not ticked, again.
+static TICKING: Turns = Turns::new();
 /// When [`idle_tick`] last ticked.
 static LAST_IDLE_TICK: Mutex<Option<Instant>> = Mutex::new(None);
 /// The service thread's tick period while only a scan is running. Longer than
@@ -248,11 +458,7 @@ pub fn frames_ticked() -> u64 {
 /// While a stream runs, [`crate::stream`] calls it as each nose frame's slot
 /// fills; while only a scan runs, the service thread does ([`idle_tick`]).
 pub fn tick() {
-    if TICKING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    tick_inner();
-    TICKING.store(false, Ordering::Release);
+    TICKING.run(tick_inner);
 }
 
 /// The service thread's tick, for a layer scan with no stream to pace it.
@@ -302,11 +508,27 @@ fn tick_inner() {
     }
     let sready = SCAN_READY_FRAME.load(Ordering::Acquire);
     if sready != 0 && frame >= sready {
-        SCAN_READY_FRAME.store(0, Ordering::Release);
-        if let Some(job) = SCAN_JOB.lock().ok().and_then(|mut g| g.take()) {
-            let msg = unsafe { write_scan(&job) };
-            set_result(msg);
+        // Written once the GPU has run every copy, or the wait for the
+        // ones it has not is over.
+        let waiting = frame < sready + SCAN_PATIENCE
+            && SCAN_JOB
+                .lock()
+                .is_ok_and(|g| g.as_ref().is_some_and(|job| !job.filled()));
+        if !waiting {
+            SCAN_READY_FRAME.store(0, Ordering::Release);
+            if let Some(job) = SCAN_JOB.lock().ok().and_then(|mut g| g.take()) {
+                let msg = unsafe { write_scan(&job) };
+                set_result(msg);
+            }
         }
+    }
+}
+
+impl ScanJob {
+    /// Whether the GPU has run every copy the scan recorded.
+    fn filled(&self) -> bool {
+        // SAFETY: each buffer was made for the copy its `rows` describe.
+        self.caps.iter().all(|rb| unsafe { rb.buf.filled(rb.rows) })
     }
 }
 
@@ -322,39 +544,42 @@ unsafe fn write_scan(job: &ScanJob) -> String {
         out.extend_from_slice(&(job.caps.len() as u32).to_le_bytes());
 
         let mut got = Vec::new();
+        let mut not_run = 0usize;
         for rb in &job.caps {
-            let (w, h, pitch, rowb) = (
-                rb.w as usize,
-                rb.h as usize,
-                rb.row_pitch as usize,
-                rb.row_bytes as usize,
-            );
-            let mut ptr: *mut c_void = std::ptr::null_mut();
-            if rb.buf.Map(0, None, Some(&mut ptr)).is_err() || ptr.is_null() {
+            // Left out rather than written as whatever the buffer held.
+            if !rb.buf.filled(rb.rows) {
+                not_run += 1;
                 continue;
             }
-            let mut bytes = Vec::with_capacity(rowb * h);
+            let (h, rowb) = (rb.rows.count as usize, rb.rows.bytes as usize);
+            let mut bytes = vec![0u8; rowb * h];
             for y in 0..h {
-                let row = std::slice::from_raw_parts(ptr.add(y * pitch) as *const u8, rowb);
-                bytes.extend_from_slice(row);
+                rb.buf
+                    .copy_row(rb.rows, y, bytes.as_mut_ptr().add(y * rowb));
             }
-            rb.buf.Unmap(0, None);
             out.extend_from_slice(&rb.role.to_le_bytes());
             out.extend_from_slice(&rb.format.to_le_bytes());
-            out.extend_from_slice(&(w as u32).to_le_bytes());
-            out.extend_from_slice(&(h as u32).to_le_bytes());
+            out.extend_from_slice(&rb.w.to_le_bytes());
+            out.extend_from_slice(&rb.rows.count.to_le_bytes());
             out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             out.extend_from_slice(&bytes);
             got.push(format!("#{} fmt{}", rb.role, rb.format));
         }
+        // The count in the header is of the layers that follow it.
+        out[8..12].copy_from_slice(&(got.len() as u32).to_le_bytes());
 
         let path = resolve_path(&job.path, "gbuf");
         if let Err(e) = std::fs::write(&path, &out) {
             return format!("scan write {}: {e}", path.display());
         }
+        let left_out = if not_run == 0 {
+            String::new()
+        } else {
+            format!("; {not_run} more left out, the GPU had not run their copies")
+        };
         format!(
-            "scanned {} layer(s) at {}x{} [{}] -> {}",
-            job.caps.len(),
+            "scanned {} layer(s) at {}x{} [{}] -> {}{left_out}",
+            got.len(),
             job.width,
             job.height,
             got.join(", "),
@@ -385,50 +610,13 @@ fn resolve_path(path: &str, ext: &str) -> std::path::PathBuf {
     out
 }
 
-/// A readback (CPU-readable) buffer of `size` bytes, in COPY_DEST state.
-pub(crate) unsafe fn create_readback_buffer(
-    device: &ID3D12Device,
-    size: u64,
-) -> Result<ID3D12Resource, String> {
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_READBACK,
-        ..Default::default()
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Alignment: 0,
-        Width: size.max(1),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT(0),
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: Default::default(),
-    };
-    let mut res: Option<ID3D12Resource> = None;
-    unsafe {
-        device
-            .CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut res,
-            )
-            .map_err(|e| format!("CreateCommittedResource(readback): {e}"))?;
-    }
-    res.ok_or_else(|| "readback resource is null".into())
-}
-
-/// Record a transition barrier and reclaim the resource reference it clones.
+/// Record a transition barrier of `subresource` (or
+/// `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`) and reclaim the resource
+/// reference it clones.
 pub(crate) unsafe fn barrier(
     list: &ID3D12GraphicsCommandList,
     res: &ID3D12Resource,
+    subresource: u32,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) {
@@ -438,7 +626,7 @@ pub(crate) unsafe fn barrier(
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
                 pResource: ManuallyDrop::new(Some(res.clone())),
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                Subresource: subresource,
                 StateBefore: before,
                 StateAfter: after,
             }),
@@ -448,4 +636,62 @@ pub(crate) unsafe fn barrier(
     // Reclaim the cloned ref so the resource's ref-count stays balanced.
     let t = unsafe { ManuallyDrop::into_inner(b.Anonymous.Transition) };
     drop(ManuallyDrop::into_inner(t.pResource));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn work_asked_for_while_it_runs_is_done_once_more() {
+        let turns = Turns::new();
+        let runs = Cell::new(0);
+        turns.run(|| {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 {
+                // Asked twice while the first round runs: neither runs
+                // inside it, and one more round answers both.
+                turns.run(|| unreachable!("two at work"));
+                turns.run(|| unreachable!("two at work"));
+            }
+        });
+        assert_eq!(runs.get(), 2);
+        // Nobody is left at work.
+        turns.run(|| runs.set(runs.get() + 1));
+        assert_eq!(runs.get(), 3);
+    }
+
+    /// From many threads: never two at work, and a round always starts
+    /// after the last one asked.
+    #[test]
+    fn rounds_do_not_overlap_and_the_last_request_is_served() {
+        static TURNS: Turns = Turns::new();
+        static AT_WORK: AtomicU32 = AtomicU32::new(0);
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        static SERVED: AtomicU64 = AtomicU64::new(0);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..20_000 {
+                        ASKED.fetch_add(1, Ordering::SeqCst);
+                        TURNS.run(|| {
+                            let asked = ASKED.load(Ordering::SeqCst);
+                            assert_eq!(AT_WORK.fetch_add(1, Ordering::SeqCst), 0);
+                            SERVED.fetch_max(asked, Ordering::SeqCst);
+                            AT_WORK.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("a round overlapped another");
+        }
+        assert_eq!(
+            SERVED.load(Ordering::SeqCst),
+            ASKED.load(Ordering::SeqCst),
+            "the last request was dropped"
+        );
+    }
 }

@@ -2,21 +2,21 @@
 // SPDX-License-Identifier: MIT
 
 use std::ffi::c_void;
-use std::time::{Duration, Instant};
 
+use infinity_viewports_diag::{event, hot};
 use infinity_viewports_protocol::{
     APPLIED_FOLLOW, APPLIED_MISSING, APPLIED_PLACED, CameraStatus, ECEF_MATCH_M, EcefMap,
     MOUNT_AIRCRAFT, NOSE_CREATING, NOSE_LIVE, NOSE_REACQUIRING, NOSE_STOPPED, fit_ecef,
     pose_populated,
 };
 use infinity_viewports_shim::{
-    Faulted, guarded_activate, guarded_call1, guarded_call1_ret, guarded_call2, guarded_call2_ret,
-    guarded_read, guarded_set_fov, guarded_write,
+    Faulted, engine_calls_poisoned, guarded_activate, guarded_call1, guarded_call1_ret,
+    guarded_call2, guarded_call2_ret, guarded_read, guarded_set_fov, guarded_write,
 };
 
 use crate::contract::*;
 use crate::control::Share;
-use crate::mount::{Mount, Mounted};
+use crate::mount::Mount;
 use crate::pose::{self, Association, Basis, Station, ViewCand};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,26 @@ struct Fns {
     refresh: Call1Ret,
 }
 
+/// The entry this driver created, and what tells it from another entry
+/// under the same id.
+///
+/// The id alone does not: a view manager numbers its entries from its own
+/// counter ([`MANAGER_ID_COUNTER`]), so a manager built where a destroyed
+/// one was (a flight reload) gives the same ids to the sim's own views.
+/// Closing or erasing "our" id there would take one of those out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Made {
+    id: u64,
+    /// The entry's node in the manager's table. A node stays where it is
+    /// for as long as it is in the table.
+    entry: u64,
+}
+
+/// A handle as the engine stores it: a control block and the generation the
+/// holder expects of it. The pair is never reused, which makes it an
+/// identity even after what it names is gone.
+type Handle = (u64, u32);
+
 /// The nose view's life. Nothing but [`Driver::release`] ends it: a view the
 /// sim takes away (a flight reload, a renderer reset, a slot reshuffle) or a
 /// step that fails goes to `Lost` and is recreated after a backoff, for as
@@ -54,24 +74,72 @@ struct Fns {
 enum Phase {
     Create,
     Ready {
-        id: u64,
+        made: Made,
         waits: u32,
     },
-    Live {
-        id: u64,
-        view: u64,
-        node: u64,
-        camera: u64,
-        renderer: u64,
-        since: u64,
-        /// Consecutive frames the view failed its health check.
-        suspect: u32,
-    },
+    Live(Live),
     /// Recreate at frame `at`.
     Lost {
         at: u64,
     },
     Stopped,
+}
+
+/// A view that is up, and everything it was made of when it came up.
+#[derive(Clone, Copy)]
+struct Live {
+    made: Made,
+    /// The camera node's handle as the entry held it then.
+    handle: Handle,
+    view: u64,
+    node: u64,
+    camera: u64,
+    renderer: u64,
+    /// The frame it came up on.
+    since: u64,
+    /// Consecutive frames the view failed its health check.
+    suspect: u32,
+}
+
+/// How the camera was posed this update: an `APPLIED_*` for the host and
+/// the words that go with it.
+///
+/// The camera's node is posed in world space every update and never moved
+/// in the sim's scene graph, so `APPLIED_PARENTED` is not among them and
+/// [`CameraStatus::parented`] stays 0.
+struct Mounted {
+    applied: u32,
+    note: &'static str,
+}
+
+/// Differing fields the view dump lists ([`Driver::projection_dump`]) before
+/// it only counts them. The two views differ in most of what they hold;
+/// the dump is to look at, once per injection, and must not bury the log.
+const DUMP_LINES: usize = 64;
+
+/// What one update says about the manager that holds our entry
+/// ([`Driver::owner_seen`]).
+enum Owner {
+    /// The update is its own.
+    Here,
+    /// The update is another manager's; ours may still be alive.
+    Other,
+    /// Ours is gone, and how that showed.
+    Gone(&'static str),
+}
+
+/// What can be done about an entry this driver created ([`Driver::disposal`]).
+enum Disposal {
+    /// It is not in the manager's table any more: nothing to give back.
+    Gone,
+    /// It is in the table without a view: erasing only unlinks it.
+    Erase,
+    /// It is in the table and holds the view it was given: close the view,
+    /// then erase.
+    CloseAndErase,
+    /// It is in the table, but the engine's close and erase would act on a
+    /// view that is not provably this entry's.
+    Leave(String),
 }
 
 /// Frames a live view may fail its health check before it counts as lost:
@@ -85,22 +153,34 @@ const RETRY_MAX: u64 = 600;
 const STABLE_FRAMES: u64 = 600;
 /// Frames to wait for a created entry to come up before erasing it.
 const READY_WAITS: u32 = 180;
-/// A manager whose entry we hold, not seen updating for this long while
-/// another one is: it was destroyed (a flight reload), our entry with it.
-const OWNER_GONE: Duration = Duration::from_secs(1);
+/// Updates of other view managers, with none of the one that holds our
+/// entry, before that one counts as destroyed (a flight reload), our entry
+/// with it. Counted rather than timed: after a stall of any length (a
+/// loading hitch, a debugger) another manager's update may be the first to
+/// run, and a clock would call the owner gone while it is next in line.
+const OWNER_MISSED_UPDATES: u32 = 120;
+/// Entries this driver may leave in the sim's tables (ones it could not
+/// prove safe to erase) before it stops making views. Each may hold one of
+/// the sim's [`VIEW_SLOTS`] scene views, and the sim needs the rest.
+const LEFT_BEHIND_LIMIT: u32 = 2;
 
 pub struct Driver {
     base: usize,
     renderer_global: u32,
-    attach_child: u32,
-    detach_node: u32,
     fns: Fns,
     phase: Phase,
     /// Updates of the owning manager (or of any manager while none owns).
     frame: u64,
     /// The view manager our entry lives in; 0 while there is none.
     owner: u64,
-    owner_seen: Instant,
+    /// Other managers' updates since the owner's last one.
+    owner_missed: u32,
+    /// The owner's id counter when last read. It only ever grows in one
+    /// manager, so a smaller value is another manager at the same address.
+    /// `None` when the counter was not where the template says.
+    owner_ids: Option<u64>,
+    /// Entries left in the sim's tables ([`LEFT_BEHIND_LIMIT`]).
+    left_behind: u32,
     /// Consecutive attempts that ended lost; drives the backoff.
     failures: u32,
     /// Views lost since injection, for the host.
@@ -126,15 +206,20 @@ pub struct Driver {
     share: Share,
     air: Mount,
     pending_note: Option<String>,
+    /// The near/far offsets are proved for this image
+    /// ([`crate::discover::Resolved::clip_offsets_proved`]).
+    clip_offsets_proved: bool,
+    /// The clip planes were found implausible once (logged once).
+    clip_refused: bool,
 }
 
 impl Driver {
-    pub fn new(base: usize, resolved: &crate::discover::Resolved) -> Driver {
-        Driver {
+    /// A driver that has made nothing yet. `share` is told so at once: the
+    /// block may still hold what an earlier core left there.
+    pub fn new(base: usize, resolved: &crate::discover::Resolved, share: Share) -> Driver {
+        let mut driver = Driver {
             base,
             renderer_global: resolved.renderer_global,
-            attach_child: resolved.attach_child,
-            detach_node: resolved.detach_node,
             fns: Fns {
                 init: fn_at(base, resolved.init),
                 activate: fn_at(base, resolved.activate),
@@ -150,7 +235,9 @@ impl Driver {
             phase: Phase::Create,
             frame: 0,
             owner: 0,
-            owner_seen: Instant::now(),
+            owner_missed: 0,
+            owner_ids: None,
+            left_behind: 0,
             failures: 0,
             losses: 0,
             status_note: "creating the nose view".into(),
@@ -168,10 +255,19 @@ impl Driver {
             pose_lock: PoseLock::Unknown,
             ecef_map: None,
             published: None,
-            share: Share::create(),
-            air: Mount::new(base, resolved.attach_child, resolved.detach_node),
+            share,
+            air: Mount::default(),
+            clip_offsets_proved: resolved.clip_offsets_proved,
+            clip_refused: false,
             pending_note: None,
-        }
+        };
+        driver.publish_nose();
+        driver
+    }
+
+    /// Gives the status block back, for a driver that is not going to run.
+    pub fn into_share(self) -> Share {
+        self.share
     }
 
     pub fn phase_name(&self) -> &'static str {
@@ -201,33 +297,25 @@ impl Driver {
     /// Gives the nose view back to the sim: closes and erases the entry this
     /// driver created, so an unload leaves no extra view rendering (and no
     /// slot taken) behind it. Must run where `step` runs, on the sim's
-    /// view-manager update. `Ok(false)` when this update is another
-    /// manager's and ours is still alive: call again on the next one.
-    /// Idempotent.
-    pub fn release(&mut self, manager: *mut c_void) -> Result<bool, String> {
-        let id = match self.phase {
-            Phase::Ready { id, .. } | Phase::Live { id, .. } => id,
-            Phase::Create | Phase::Lost { .. } | Phase::Stopped => {
-                self.stop("given back for an unload");
-                return Ok(true);
-            }
+    /// view-manager update. False when this update is another manager's and
+    /// ours is still alive: call again on the next one. Idempotent. `why`
+    /// is the status note the stopped driver leaves for the host.
+    pub fn release(&mut self, manager: *mut c_void, why: &str) -> bool {
+        let Some((made, handle)) = self.made() else {
+            self.stop(why);
+            return true;
         };
         if manager.is_null() {
-            return Ok(false);
+            return false;
         }
-        if manager as u64 != self.owner {
-            if self.owner_seen.elapsed() < OWNER_GONE {
-                return Ok(false);
-            }
+        match self.owner_seen(manager as u64) {
+            Owner::Other => return false,
             // Our manager is gone, and the entry with it.
-            self.stop("given back for an unload");
-            return Ok(true);
+            Owner::Gone(_) => {}
+            Owner::Here => self.give_back(manager, made, handle),
         }
-        let erased = self.erase_entry(manager, id);
-        self.stop("given back for an unload");
-        erased?;
-        self.note(format!("nose view {id:#x} erased"));
-        Ok(true)
+        self.stop(why);
+        true
     }
 
     fn stop(&mut self, why: &str) {
@@ -237,57 +325,178 @@ impl Driver {
         self.publish_nose();
     }
 
-    /// Closes and erases entry `id` if it is still in `manager`'s table.
-    fn erase_entry(&mut self, manager: *mut c_void, id: u64) -> Result<(), String> {
-        if !matches!(find_entry(manager as u64, id), Ok(Some(_))) {
-            return Ok(());
+    /// The entry in the sim right now, and the node handle it went live
+    /// with.
+    fn made(&self) -> Option<(Made, Option<Handle>)> {
+        match self.phase {
+            Phase::Ready { made, .. } => Some((made, None)),
+            Phase::Live(live) => Some((live.made, Some(live.handle))),
+            Phase::Create | Phase::Lost { .. } | Phase::Stopped => None,
         }
-        if let Phase::Live { view, node, .. } = self.phase {
-            // Undo a parenting before the node goes.
-            let _ = self.air.resolve(false, 0, view, node);
+    }
+
+    /// Reads one update for news of the manager that holds our entry.
+    fn owner_seen(&mut self, manager: u64) -> Owner {
+        if manager != self.owner {
+            self.owner_missed += 1;
+            return if self.owner_missed < OWNER_MISSED_UPDATES {
+                Owner::Other
+            } else {
+                Owner::Gone("the view manager holding it went away")
+            };
         }
+        self.owner_missed = 0;
+        let Some(before) = self.owner_ids else {
+            return Owner::Here;
+        };
+        match read_u64(manager + MANAGER_ID_COUNTER) {
+            Ok(ids) if ids < before => {
+                Owner::Gone("the view manager was rebuilt where the old one was")
+            }
+            Ok(ids) => {
+                self.owner_ids = Some(ids);
+                Owner::Here
+            }
+            // Cannot tell; the step's own reads say more.
+            Err(_) => Owner::Here,
+        }
+    }
+
+    /// Works out, from reads alone, what may be asked of the engine about
+    /// `made`.
+    ///
+    /// `activate_entry` and `erase_entry` take `(manager, id)` and trust
+    /// the entry they find. Both go to the view at the entry's slot index:
+    /// the first without checking that the entry is ready (the index means
+    /// nothing before then), neither checking that the slot is still that
+    /// entry's. Asked about an entry in the wrong state they close or
+    /// release some other view, so the checks are made here.
+    fn disposal(
+        &self,
+        manager: u64,
+        made: Made,
+        handle: Option<Handle>,
+    ) -> Result<Disposal, String> {
+        // Without a renderer both engine functions return at once and the
+        // entry stays.
+        let Some(renderer) = read_global(self.base, self.renderer_global)? else {
+            return Ok(Disposal::Leave("there is no renderer".into()));
+        };
+        let entry = made.entry;
+        // Not in the table, or its id now names an entry that is not ours
+        // (so ours is not in the table).
+        if find_entry(manager, made.id)? != Some(entry)
+            || read_u32(entry + ENTRY_MODE)? != MODE_INDEPENDENT
+        {
+            return Ok(Disposal::Gone);
+        }
+        match read_u8(entry + ENTRY_READY)? {
+            0 => return Ok(Disposal::Erase),
+            1 => {}
+            other => return Ok(Disposal::Leave(format!("its ready byte is {other}"))),
+        }
+        let index = read_i32(entry + ENTRY_VIEW_INDEX)?;
+        if !(0..VIEW_SLOTS as i32).contains(&index) {
+            return Ok(Disposal::Leave(format!(
+                "its view index {index} is outside the pool"
+            )));
+        }
+        let array = read_u64(renderer + RENDERER_VIEW_ARRAY)?;
+        let view = read_u64(array + index as u64 * 8)?;
+        let node = read_handle(entry + ENTRY_NODE_HANDLE)?;
+        if handle.is_some_and(|live| live != node) {
+            return Ok(Disposal::Leave(
+                "it holds another camera node than it went live with".into(),
+            ));
+        }
+        // Compared as stored, not resolved: after a flight reload the node
+        // is gone, but the slot keeps the same (dead) handle until it is
+        // given to another entry.
+        if node.0 == 0 || read_handle(view + VIEW_NODE_HANDLE)? != node {
+            return Ok(Disposal::Leave(format!(
+                "view slot {index} does not hold its camera node"
+            )));
+        }
+        Ok(Disposal::CloseAndErase)
+    }
+
+    /// Closes and erases `made` as far as that is provably safe
+    /// ([`disposal`](Self::disposal)). An entry it cannot erase is left in
+    /// the sim's table and counted.
+    fn give_back(&mut self, manager: *mut c_void, made: Made, handle: Option<Handle>) {
+        let id = made.id;
+        // After a faulted engine call nothing more is asked of the engine.
+        let disposal = if engine_calls_poisoned() {
+            Ok(Disposal::Leave(
+                "engine calls are stopped after a fault".into(),
+            ))
+        } else {
+            self.disposal(manager as u64, made, handle)
+        };
+        let kept = match disposal {
+            Ok(Disposal::Gone) => return,
+            Ok(Disposal::Erase) => self.erase(manager, id, false).err(),
+            Ok(Disposal::CloseAndErase) => self.erase(manager, id, true).err(),
+            Ok(Disposal::Leave(why)) => Some(why),
+            Err(err) => Some(format!("it could not be examined ({err})")),
+        };
+        match kept {
+            None => self.note(format!("nose view {id:#x} erased")),
+            Some(why) => {
+                self.left_behind += 1;
+                self.note(format!("entry {id:#x} left in the sim's table: {why}"));
+            }
+        }
+    }
+
+    /// Asks the engine to erase entry `id`, closing its view first when it
+    /// has one, and checks that the entry went.
+    fn erase(&mut self, manager: *mut c_void, id: u64, close: bool) -> Result<(), String> {
+        if close {
+            calling_rare("activate(close)", manager as u64, id);
+            unsafe {
+                guarded_activate(self.fns.activate, manager, id, false)
+                    .map_err(fault("activate(close) on erase"))?
+            };
+        }
+        calling_rare("erase_entry", manager as u64, id);
         unsafe {
-            guarded_activate(self.fns.activate, manager, id, false)
-                .map_err(fault("activate(close) on erase"))?;
             guarded_call2(self.fns.erase, manager, id as usize as *mut c_void)
-                .map_err(fault("erase_entry"))?;
+                .map_err(fault("erase_entry"))?
+        };
+        match find_entry(manager as u64, id)? {
+            None => Ok(()),
+            Some(_) => Err("the engine kept it".into()),
         }
-        Ok(())
     }
 
     pub fn step(&mut self, manager: *mut c_void) -> Result<(), String> {
         if matches!(self.phase, Phase::Stopped) || manager.is_null() {
             return Ok(());
         }
-        let m = manager as u64;
+        if engine_calls_poisoned() {
+            self.stop_on_fault();
+            return Err("engine call faulted".into());
+        }
         if self.owner != 0 {
-            if m == self.owner {
-                self.owner_seen = Instant::now();
-            } else if self.owner_seen.elapsed() < OWNER_GONE {
+            match self.owner_seen(manager as u64) {
+                Owner::Here => {}
                 // Another manager instance's update; ours runs too.
-                return Ok(());
-            } else {
-                // Ours stopped updating: destroyed, and our entry with it.
-                // Nothing is left to erase.
-                self.owner = 0;
-                self.lost(None, "the view manager holding it went away");
-                self.publish_nose();
-                return Ok(());
+                Owner::Other => return Ok(()),
+                // Destroyed, and our entry with it: nothing is left to
+                // erase.
+                Owner::Gone(why) => {
+                    self.lost(None, why);
+                    self.publish_nose();
+                    return Ok(());
+                }
             }
         }
         self.frame += 1;
         let result = match self.phase {
             Phase::Create => self.try_create(manager),
-            Phase::Ready { id, waits } => self.try_ready(manager, id, waits),
-            Phase::Live {
-                id,
-                view,
-                node,
-                camera,
-                renderer,
-                since,
-                suspect,
-            } => self.track(manager, id, view, node, camera, renderer, since, suspect),
+            Phase::Ready { made, waits } => self.try_ready(manager, made, waits),
+            Phase::Live(live) => self.track(manager, live),
             Phase::Lost { at } => {
                 if self.frame >= at {
                     self.phase = Phase::Create;
@@ -305,24 +514,51 @@ impl Driver {
         result
     }
 
-    /// The view is gone or failed: erase what is left of it (when `manager`
-    /// still holds it) and schedule a fresh one.
+    /// An engine call faulted (in this step or an earlier one): the
+    /// engine's state is unknown, so this driver makes no further calls at
+    /// all, not even the close and erase a lost view would get. The manager
+    /// reads the note and leaves this sim alone.
+    fn stop_on_fault(&mut self) {
+        let detail = infinity_viewports_shim::last_fault()
+            .map(|f| f.to_string())
+            .unwrap_or_default();
+        self.note(format!(
+            "an engine call faulted ({detail}); the nose view is stopped for this sim session"
+        ));
+        self.stop(&format!("{ENGINE_FAULT_NOTE} {detail}"));
+    }
+
+    /// The view is gone or failed: give back what is left of it (when
+    /// `manager` still holds it) and schedule a fresh one.
     fn lost(&mut self, manager: Option<*mut c_void>, why: &str) {
-        if let (Some(manager), Phase::Ready { id, .. } | Phase::Live { id, .. }) =
-            (manager, self.phase)
+        if let (Some(manager), Some((made, handle))) = (manager, self.made())
             && manager as u64 == self.owner
-            && let Err(err) = self.erase_entry(manager, id)
         {
-            self.note(format!("could not erase the lost entry {id:#x}: {err}"));
+            self.give_back(manager, made, handle);
         }
         self.failures = self.failures.saturating_add(1);
         self.losses = self.losses.saturating_add(1);
+        self.owner = 0;
+        self.reset_view_state();
+        if engine_calls_poisoned() {
+            // The fault says more than the entry it made us leave behind.
+            self.stop_on_fault();
+            return;
+        }
+        if self.left_behind >= LEFT_BEHIND_LIMIT {
+            let left = self.left_behind;
+            self.note(format!(
+                "nose view lost: {why}; {left} entries could not be given back, so no more are made in this sim session"
+            ));
+            self.stop(&format!(
+                "{DISABLED_NOTE} {left} nose views could not be given back to the sim"
+            ));
+            return;
+        }
         let delay = retry_delay(self.failures);
         self.phase = Phase::Lost {
             at: self.frame + delay,
         };
-        self.owner = 0;
-        self.reset_view_state();
         self.status_note = format!("nose view lost ({why}); reacquiring");
         self.note(format!(
             "nose view lost: {why}; recreating in {delay} frames (attempt {})",
@@ -342,7 +578,7 @@ impl Driver {
         self.stock_near = None;
         self.mount_note = None;
         self.mount_diag_done = false;
-        self.air = Mount::new(self.base, self.attach_child, self.detach_node);
+        self.air = Mount::default();
         self.published = None;
     }
 
@@ -355,7 +591,6 @@ impl Driver {
         status.nose_losses = self.losses;
         if nose != NOSE_LIVE {
             status.applied = APPLIED_MISSING;
-            status.parented = 0;
             status.set_note(&self.status_note);
         }
         if self
@@ -387,12 +622,14 @@ impl Driver {
         #[repr(C, align(16))]
         struct Desc([u8; 256]);
         let mut desc = Desc([0u8; 256]);
+        calling_rare("initialize_descriptor", 0, 0);
         unsafe {
             guarded_call1(self.fns.init, desc.0.as_mut_ptr().cast())
                 .map_err(fault("initialize_descriptor"))?
         };
         desc.0[40] = MODE_INDEPENDENT as u8;
         desc.0[44] = 1;
+        calling_rare("create_entry", manager as u64, 0);
         let id = unsafe {
             guarded_call2_ret(self.fns.create, manager, desc.0.as_mut_ptr().cast())
                 .map_err(fault("create_entry"))?
@@ -404,29 +641,63 @@ impl Driver {
             }
             return Ok(());
         }
+        let manager = manager as u64;
+        let Ok(Some(entry)) = find_entry(manager, id) else {
+            // The entry just made is not where the table is recorded to
+            // be, so it cannot be followed. It is erased at once, while
+            // the id is certain to be the one the engine just issued, and
+            // no more are made.
+            calling_rare("erase_entry", manager, id);
+            let erased = unsafe {
+                guarded_call2(
+                    self.fns.erase,
+                    manager as *mut c_void,
+                    id as usize as *mut c_void,
+                )
+            };
+            self.note(format!(
+                "created entry {id:#x} but it is not in the manager's table as recorded; the manager layout changed, stopping (erase {})",
+                if erased.is_ok() { "asked" } else { "faulted" }
+            ));
+            self.stop(&format!(
+                "{DISABLED_NOTE} the view manager layout changed in this sim build"
+            ));
+            return Ok(());
+        };
         self.note(format!("created entry {id:#x}"));
-        self.owner = manager as u64;
-        self.owner_seen = Instant::now();
-        self.phase = Phase::Ready { id, waits: 0 };
+        self.owner = manager;
+        self.owner_missed = 0;
+        // The counter the id came from reads the id just issued, or it is
+        // not where the template says and is not used.
+        self.owner_ids = read_u64(manager + MANAGER_ID_COUNTER)
+            .ok()
+            .filter(|&ids| ids == id);
+        if self.owner_ids.is_none() {
+            self.note(
+                "the manager's id counter does not read the id just issued; a manager rebuilt in place is told apart by the entry alone"
+                    .into(),
+            );
+        }
+        self.phase = Phase::Ready {
+            made: Made { id, entry },
+            waits: 0,
+        };
         Ok(())
     }
 
-    fn try_ready(&mut self, manager: *mut c_void, id: u64, waits: u32) -> Result<(), String> {
+    fn try_ready(&mut self, manager: *mut c_void, made: Made, waits: u32) -> Result<(), String> {
+        let Made { id, entry } = made;
         if waits > READY_WAITS {
-            // `lost` erases it.
+            // `lost` gives it back.
             return Err(format!("entry {id:#x} never became ready"));
         }
-        let Some(entry) = find_entry(manager as u64, id)? else {
-            self.phase = Phase::Ready {
-                id,
-                waits: waits + 1,
-            };
-            return Ok(());
-        };
+        if find_entry(manager as u64, id)? != Some(entry) {
+            return Err(format!("entry {id:#x} is no longer in the table"));
+        }
         let ready = read_u8(entry + ENTRY_READY)?;
         if ready == 0 {
             self.phase = Phase::Ready {
-                id,
+                made,
                 waits: waits + 1,
             };
             return Ok(());
@@ -448,7 +719,7 @@ impl Driver {
         }
         let Some(renderer) = read_global(self.base, self.renderer_global)? else {
             self.phase = Phase::Ready {
-                id,
+                made,
                 waits: waits + 1,
             };
             return Ok(());
@@ -459,7 +730,7 @@ impl Driver {
         let view_node = resolve_handle(view + VIEW_NODE_HANDLE)?;
         if node == 0 || node != view_node {
             self.phase = Phase::Ready {
-                id,
+                made,
                 waits: waits + 1,
             };
             return Ok(());
@@ -468,12 +739,15 @@ impl Driver {
         let kind = read_u16(camera + CAMERA_TYPE)?;
         if kind != CAMERA_TYPE_VALUE {
             self.phase = Phase::Ready {
-                id,
+                made,
                 waits: waits + 1,
             };
             return Ok(());
         }
 
+        // The entry is ready, its index is in the pool and its view holds
+        // its camera node: what `activate_entry` assumes without checking.
+        calling_rare("activate(close)", manager as u64, id);
         unsafe {
             guarded_activate(self.fns.activate, manager, id, false)
                 .map_err(fault("activate(close)"))?
@@ -481,26 +755,45 @@ impl Driver {
         let flags = read_u64(view + VIEW_FLAGS)?;
         if flags & 1 == 0 {
             self.phase = Phase::Ready {
-                id,
+                made,
                 waits: waits + 1,
             };
             return Ok(());
         }
         if !self.sized {
+            // The dimensions offset is not searched: on a layout that moved,
+            // the 24 bytes written here would land in live fields. A real
+            // view holds three plausible sizes there; anything else stops
+            // the driver rather than corrupt the view.
+            let dims = read_size_pairs(view + VIEW_DIMENSIONS)?;
+            if !dims.iter().all(|&(w, h)| plausible_size(w, h)) {
+                self.note(format!(
+                    "view {view:#x}: sizes at +{VIEW_DIMENSIONS:#x} read {dims:?}; the view layout changed, not writing"
+                ));
+                // Not left behind: a stopped core is taken out and another
+                // injected, and each would leave one more.
+                self.give_back(manager, made, None);
+                self.stop(&format!(
+                    "{DISABLED_NOTE} the view layout changed in this sim build"
+                ));
+                return Ok(());
+            }
             write_nose_size(view)?;
             let control = self.share.read();
             self.sync_camera_clip(renderer, view, camera, control.near_m, control.far_m)?;
+            calling_rare("update_view", view, id);
             unsafe {
                 guarded_call1(self.fns.update_view, view as *mut c_void)
                     .map_err(fault("update_view"))?
             };
+            calling_rare("refresh_output", view, id);
             let produced = unsafe {
                 guarded_call1_ret(self.fns.refresh, view as *mut c_void)
                     .map_err(fault("refresh_output"))?
             };
             if produced as u64 != view + VIEW_OUTPUT {
                 self.phase = Phase::Ready {
-                    id,
+                    made,
                     waits: waits + 1,
                 };
                 if !self.refresh_noted {
@@ -514,6 +807,10 @@ impl Driver {
             self.sized = true;
         }
         self.apply_pose(view, node, camera)?;
+        // Read before the view opens: an entry that cannot be told from
+        // another later is not driven.
+        let handle = read_handle(entry + ENTRY_NODE_HANDLE)?;
+        calling_rare("activate(open)", manager as u64, id);
         unsafe {
             guarded_activate(self.fns.activate, manager, id, true)
                 .map_err(fault("activate(open)"))?
@@ -525,54 +822,34 @@ impl Driver {
                 self.losses
             ));
         }
-        self.phase = Phase::Live {
-            id,
+        self.phase = Phase::Live(Live {
+            made,
+            handle,
             view,
             node,
             camera,
             renderer,
             since: self.frame,
             suspect: 0,
-        };
+        });
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn track(
-        &mut self,
-        manager: *mut c_void,
-        id: u64,
-        view: u64,
-        node: u64,
-        camera: u64,
-        renderer: u64,
-        since: u64,
-        suspect: u32,
-    ) -> Result<(), String> {
-        let health = still_ours(
-            self.base,
-            self.renderer_global,
-            manager as u64,
-            id,
-            view,
-            node,
-            camera,
-            renderer,
-        );
+    fn track(&mut self, manager: *mut c_void, live: Live) -> Result<(), String> {
+        let health = still_ours(self.base, self.renderer_global, manager as u64, &live);
         let suspect = match health {
             Ok(()) => 0,
-            Err(why) if suspect + 1 >= SUSPECT_FRAMES => return Err(why),
-            Err(_) => suspect + 1,
+            Err(why) if live.suspect + 1 >= SUSPECT_FRAMES => return Err(why),
+            Err(_) => live.suspect + 1,
         };
-        self.phase = Phase::Live {
-            id,
+        self.phase = Phase::Live(Live { suspect, ..live });
+        let Live {
             view,
             node,
             camera,
-            renderer,
             since,
-            suspect,
-        };
+            ..
+        } = live;
         if suspect != 0 {
             // Not posed while in doubt: the node may already be freed.
             return Ok(());
@@ -580,9 +857,12 @@ impl Driver {
         if self.failures > 0 && self.frame.saturating_sub(since) > STABLE_FRAMES {
             self.failures = 0;
         }
+        // Both through `note`: they are added to what this update already
+        // has to say, and neither is dropped for the other.
         if !self.proj_dumped {
             self.proj_dumped = true;
-            self.pending_note = Some(self.projection_dump(view, camera));
+            let dump = self.projection_dump(view, camera);
+            self.note(dump);
         }
         if let Ok(cur) = read_ladder(view) {
             if cur
@@ -591,17 +871,18 @@ impl Driver {
                 .any(|(a, b)| a.to_bits() != b.to_bits())
             {
                 self.ladder = cur;
-                if self.pending_note.is_none() {
-                    self.pending_note = Some(format!(
-                        "view+0x460 ladder: {:.2} {:.2} {:.2} {:.2}",
-                        cur[0], cur[1], cur[2], cur[3]
-                    ));
-                }
+                self.note(format!(
+                    "view+0x460 ladder: {:.2} {:.2} {:.2} {:.2}",
+                    cur[0], cur[1], cur[2], cur[3]
+                ));
             }
         }
         self.apply_pose(view, node, camera)
     }
 
+    /// The nose view beside the pilot's, field by field: what to look at
+    /// when the picture's projection is off. Made once per injection, for
+    /// the first view that comes up; at most [`DUMP_LINES`] fields.
     fn projection_dump(&self, our_view: u64, nose_camera: u64) -> String {
         let Some(renderer) = read_global(self.base, self.renderer_global).ok().flatten() else {
             return "view dump: no renderer".into();
@@ -622,7 +903,10 @@ impl Driver {
             ),
             "  differing plausible f32 (off: nose | pilot ; also as f64):".into(),
         ];
-        lines.extend(diff_plausible_f32(our_view, pilot_view, 0x00, 0x600));
+        lines.extend(first_lines(
+            diff_plausible_f32(our_view, pilot_view, 0x00, 0x600),
+            DUMP_LINES,
+        ));
         lines.join("\n")
     }
 
@@ -672,7 +956,6 @@ impl Driver {
                 pose::basis_from_look(eye, look_at, look_up),
                 Mounted {
                     applied: APPLIED_FOLLOW,
-                    parented: 0,
                     note: "following the pilot view",
                 },
             )
@@ -689,7 +972,6 @@ impl Driver {
                 Some(f),
                 Mounted {
                     applied: APPLIED_PLACED,
-                    parented: 0,
                     note,
                 },
             )
@@ -698,7 +980,6 @@ impl Driver {
                 Some(s),
                 Mounted {
                     applied: APPLIED_PLACED,
-                    parented: 0,
                     note: "on the sim pose (no model transform; lags the frame)",
                 },
             )
@@ -707,7 +988,6 @@ impl Driver {
                 None,
                 Mounted {
                     applied: APPLIED_MISSING,
-                    parented: 0,
                     note: "no aircraft pose; camera held",
                 },
             )
@@ -736,18 +1016,21 @@ impl Driver {
             ) {
                 origin = position;
                 unsafe {
+                    calling("set_position", node);
                     guarded_call2(
                         self.fns.set_position,
                         node as *mut c_void,
                         position.as_ptr() as *mut c_void,
                     )
                     .map_err(fault("set_position"))?;
+                    calling("set_up", camera);
                     guarded_call2(
                         self.fns.set_up,
                         camera as *mut c_void,
                         up.as_ptr() as *mut c_void,
                     )
                     .map_err(fault("set_up"))?;
+                    calling("set_target", camera);
                     guarded_call2(
                         self.fns.set_target,
                         camera as *mut c_void,
@@ -757,6 +1040,7 @@ impl Driver {
                 }
             }
         }
+        calling("set_fov", camera);
         unsafe {
             guarded_set_fov(
                 self.fns.set_fov,
@@ -767,6 +1051,7 @@ impl Driver {
         }
         let (near, far) =
             self.sync_camera_clip(renderer, our_view, camera, control.near_m, control.far_m)?;
+        calling("update_view", our_view);
         unsafe {
             guarded_call1(self.fns.update_view, our_view as *mut c_void)
                 .map_err(fault("update_view"))?
@@ -850,7 +1135,6 @@ impl Driver {
         }
         let mut status = CameraStatus::empty();
         status.applied = mounted.applied;
-        status.parented = mounted.parented;
         status.fov_deg = fov;
         status.near_m = near;
         status.far_m = far;
@@ -878,6 +1162,19 @@ impl Driver {
         far_m: f32,
     ) -> Result<(f32, f32), String> {
         let nose = read_clip(camera)?;
+        // Write the planes only where the offsets are proved for this build
+        // and the camera holds plausible planes there now: anything else
+        // means the layout moved, and the write would corrupt it.
+        if !self.clip_offsets_proved || !plausible_clip(nose) {
+            if !self.clip_refused {
+                self.clip_refused = true;
+                self.note(format!(
+                    "camera clip planes left alone (offsets proved: {}, read {nose:?})",
+                    self.clip_offsets_proved
+                ));
+            }
+            return Ok((nose[0], nose[1]));
+        }
         let (want_far, want_default, manual) = if far_m > 0.0 {
             (far_m, far_m, true)
         } else if let Some((_, pilot_camera)) = pilot_pick(renderer, our_view)? {
@@ -1113,6 +1410,16 @@ fn pilot_pick(renderer: u64, our_view: u64) -> Result<Option<(u64, u64)>, String
     Ok((camera != 0).then_some((view, camera)))
 }
 
+/// The first `limit` of `lines`, and after them how many were left out.
+fn first_lines(mut lines: Vec<String>, limit: usize) -> Vec<String> {
+    let more = lines.len().saturating_sub(limit);
+    lines.truncate(limit);
+    if more != 0 {
+        lines.push(format!("    ({more} more differ)"));
+    }
+    lines
+}
+
 fn diff_plausible_f32(a: u64, b: u64, start: u64, end: u64) -> Vec<String> {
     let mut out = Vec::new();
     let mut off = start;
@@ -1145,26 +1452,27 @@ fn retry_delay(failures: u32) -> u64 {
     (RETRY_FIRST << failures.saturating_sub(1).min(8)).min(RETRY_MAX)
 }
 
-/// Whether the live view is still the one we made: the entry still in the
-/// table and ready, on the same slot, bound to the same node and camera, in
-/// the same renderer. Otherwise, why not.
-#[allow(clippy::too_many_arguments)]
-fn still_ours(
-    base: usize,
-    renderer_global: u32,
-    manager: u64,
-    id: u64,
-    view: u64,
-    node: u64,
-    camera: u64,
-    renderer: u64,
-) -> Result<(), String> {
+/// Whether the live view is still the one we made: the same entry under
+/// the id, ready, on the same slot, bound to the same node and camera, in
+/// the same renderer and at the nose size. Otherwise, why not.
+fn still_ours(base: usize, renderer_global: u32, manager: u64, live: &Live) -> Result<(), String> {
+    let Live {
+        made: Made { id, entry },
+        handle,
+        view,
+        node,
+        camera,
+        renderer,
+        ..
+    } = *live;
     if read_global(base, renderer_global)? != Some(renderer) {
         return Err("the renderer was replaced".into());
     }
-    let Some(entry) = find_entry(manager, id)? else {
-        return Err(format!("the sim removed entry {id:#x}"));
-    };
+    match find_entry(manager, id)? {
+        Some(found) if found == entry => {}
+        Some(_) => return Err(format!("id {id:#x} now names another entry")),
+        None => return Err(format!("the sim removed entry {id:#x}")),
+    }
     if read_u8(entry + ENTRY_READY)? != 1 {
         return Err(format!("entry {id:#x} is no longer ready"));
     }
@@ -1176,6 +1484,9 @@ fn still_ours(
     if read_u64(array + index as u64 * 8)? != view {
         return Err(format!("entry {id:#x} moved to another view"));
     }
+    if read_handle(entry + ENTRY_NODE_HANDLE)? != handle {
+        return Err(format!("entry {id:#x} was given another camera node"));
+    }
     if resolve_handle(entry + ENTRY_NODE_HANDLE)? != node
         || resolve_handle(view + VIEW_NODE_HANDLE)? != node
     {
@@ -1185,6 +1496,14 @@ fn still_ours(
         || read_u16(camera + CAMERA_TYPE)? != CAMERA_TYPE_VALUE
     {
         return Err("the view's camera was replaced".into());
+    }
+    // When the main view changes size, the manager's update writes the new
+    // size into the view of every entry, ours included. The view then no
+    // longer draws the nose picture, and its size is only set while it is
+    // closed, so it is made again.
+    let (w, h) = read_dimensions(view + VIEW_DIMENSIONS)?;
+    if (w, h) != (NOSE_WIDTH, NOSE_HEIGHT) {
+        return Err(format!("the sim resized the view to {w}x{h}"));
     }
     Ok(())
 }
@@ -1262,6 +1581,11 @@ fn read_association(addr: u64) -> Result<Association, String> {
     })
 }
 
+/// The handle stored at `addr`, as stored.
+fn read_handle(addr: u64) -> Result<Handle, String> {
+    Ok((read_u64(addr)?, read_u32(addr + 8)?))
+}
+
 fn resolve_handle(addr: u64) -> Result<u64, String> {
     let assoc = read_association(addr)?;
     if pose::slot_is_free(assoc) {
@@ -1269,6 +1593,19 @@ fn resolve_handle(addr: u64) -> Result<u64, String> {
     } else {
         Ok(assoc.payload)
     }
+}
+
+fn read_size_pairs(addr: u64) -> Result<[(i32, i32); 3], String> {
+    Ok([
+        read_dimensions(addr)?,
+        read_dimensions(addr + 8)?,
+        read_dimensions(addr + 16)?,
+    ])
+}
+
+/// A render size a view could hold.
+fn plausible_size(w: i32, h: i32) -> bool {
+    (1..=16_384).contains(&w) && (1..=16_384).contains(&h)
 }
 
 fn read_dimensions(addr: u64) -> Result<(i32, i32), String> {
@@ -1290,8 +1627,55 @@ fn fn_at<T: Copy>(base: usize, rva: u32) -> T {
     unsafe { std::mem::transmute_copy(&addr) }
 }
 
+/// Starts the status note of a driver stopped by a faulted engine call. The
+/// manager matches on it: such a sim gets no fresh injection.
+pub const ENGINE_FAULT_NOTE: &str = "engine fault:";
+
+/// The status note of a driver that gave its view back for an unload.
+pub const UNLOAD_NOTE: &str = "given back for an unload";
+
+/// Tells the host that a core has loaded and is finding its way around the
+/// sim. Until a core publishes, the block holds what the last one left.
+pub fn publish_starting(share: &Share) {
+    let mut status = CameraStatus::empty();
+    status.applied = APPLIED_MISSING;
+    status.nose = NOSE_CREATING;
+    status.set_note("starting");
+    share.publish(status);
+}
+
+/// Tells the host that this core makes no nose view, and why.
+pub fn publish_stopped(share: &Share, why: &str) {
+    let mut status = CameraStatus::empty();
+    status.applied = APPLIED_MISSING;
+    status.nose = NOSE_STOPPED;
+    status.set_note(why);
+    share.publish(status);
+}
+
+/// Starts the status note of a driver that stopped for a reason a fresh
+/// injection would only repeat (a layout that moved in this sim build,
+/// entries it could not give back). The manager matches on it and injects
+/// nothing more into that sim.
+pub const DISABLED_NOTE: &str = "disabled:";
+
+/// Breadcrumb for a per-frame engine call about to be made: if the sim dies
+/// inside it, the last breadcrumb says which call that was.
+fn calling(what: &str, on: u64) {
+    hot!("engine {what}({on:#x})");
+}
+
+/// As [`calling`], for the calls that make, open, close and erase a view.
+/// These stay in the file long after the per-frame ones have wrapped.
+fn calling_rare(what: &str, on: u64, id: u64) {
+    event!("engine {what}({on:#x}, {id:#x})");
+}
+
 fn fault(what: &'static str) -> impl Fn(Faulted) -> String {
-    move |_| format!("{what} faulted")
+    move |_| match infinity_viewports_shim::last_fault() {
+        Some(f) if engine_calls_poisoned() => format!("{what} faulted: {f}"),
+        _ => format!("{what} faulted"),
+    }
 }
 
 fn read_bytes<const N: usize>(addr: u64) -> Result<[u8; N], String> {
@@ -1334,6 +1718,7 @@ fn read_f64(addr: u64) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_sim::{MAIN_SIZE, World};
 
     #[test]
     fn recreating_backs_off_to_a_ceiling_and_never_stops() {
@@ -1343,5 +1728,261 @@ mod tests {
         assert_eq!(retry_delay(10), RETRY_MAX);
         assert_eq!(retry_delay(u32::MAX), RETRY_MAX);
         assert_eq!(retry_delay(0), RETRY_FIRST);
+    }
+
+    fn driver() -> Driver {
+        let (base, resolved) = World::resolved();
+        Driver::new(base, &resolved, Share::create())
+    }
+
+    /// One frame: the driver's step runs ahead of the sim's own update.
+    fn frame(world: &mut World, driver: &mut Driver) {
+        let _ = driver.step(world.manager as *mut c_void);
+        world.update();
+    }
+
+    /// Runs frames until the driver is in `phase`; panics if it never is.
+    fn run_until(world: &mut World, driver: &mut Driver, phase: &str) {
+        for _ in 0..2 * RETRY_MAX {
+            if driver.phase_name() == phase {
+                return;
+            }
+            frame(world, driver);
+        }
+        panic!(
+            "never reached {phase}; at {}, notes {:?}, calls {:?}",
+            driver.phase_name(),
+            driver.take_note(),
+            world.calls
+        );
+    }
+
+    /// The id of the view the driver holds.
+    fn id_of(driver: &Driver) -> u64 {
+        driver.made().map(|(made, _)| made.id).unwrap()
+    }
+
+    #[test]
+    fn a_long_dump_is_cut_and_says_by_how_much() {
+        let lines = |n: usize| (0..n).map(|i| i.to_string()).collect::<Vec<_>>();
+        assert_eq!(first_lines(lines(3), 3), lines(3));
+        let cut = first_lines(lines(10), 3);
+        assert_eq!(cut[..3], lines(3));
+        assert_eq!(cut[3..], ["    (7 more differ)"]);
+    }
+
+    /// The view dump and the first ladder reading come on the same update.
+    /// Each is added to the update's note; neither replaces it or is left
+    /// out because there already is one.
+    #[test]
+    fn the_first_live_update_reports_the_dump_and_the_ladder() {
+        let mut world = World::new();
+        let mut driver = driver();
+        run_until(&mut world, &mut driver, "live");
+        frame(&mut world, &mut driver);
+        let note = driver.take_note().unwrap_or_default();
+        assert!(
+            note.contains("created entry"),
+            "what came before is gone: {note}"
+        );
+        assert!(note.contains("view dump"), "{note}");
+        assert!(note.contains("ladder"), "{note}");
+        // Once per injection: a view made later is not dumped again.
+        for _ in 0..5 {
+            frame(&mut world, &mut driver);
+        }
+        let later = driver.take_note().unwrap_or_default();
+        assert!(!later.contains("view dump"), "{later}");
+    }
+
+    #[test]
+    fn a_view_comes_up_at_the_nose_size_and_is_given_back() {
+        let mut world = World::new();
+        let mut driver = driver();
+        run_until(&mut world, &mut driver, "live");
+        let id = id_of(&driver);
+        assert_eq!(id, 2, "after the pilot's own view");
+        assert_eq!(world.view_size(id), Some((NOSE_WIDTH, NOSE_HEIGHT)));
+        assert_eq!(world.view_open(id), Some(true));
+        assert_eq!(world.slots_taken(), 2);
+        for _ in 0..10 {
+            frame(&mut world, &mut driver);
+        }
+        assert_eq!(driver.phase_name(), "live");
+
+        assert!(driver.release(world.manager as *mut c_void, UNLOAD_NOTE));
+        assert_eq!(driver.phase_name(), "stopped");
+        assert_eq!(world.ids(), [1], "only the pilot's view is left");
+        assert_eq!(world.slots_taken(), 1);
+        assert_eq!(world.calls.last().unwrap(), &format!("erase {id}"));
+        assert_eq!(world.violations, Vec::<String>::new());
+        // Asked again, it has nothing to do.
+        let calls = world.calls.len();
+        assert!(driver.release(world.manager as *mut c_void, UNLOAD_NOTE));
+        assert_eq!(world.calls.len(), calls);
+    }
+
+    /// The engine's `activate_entry` goes to the view at the entry's index
+    /// without checking that the entry has one yet.
+    #[test]
+    fn an_entry_that_never_comes_up_is_erased_without_touching_a_view() {
+        let mut world = World::new();
+        world.realizes = false;
+        let mut driver = driver();
+        run_until(&mut world, &mut driver, "lost");
+        assert_eq!(world.count("create"), 1);
+        assert_eq!(world.count("erase"), 1);
+        assert_eq!(world.count("close") + world.count("open"), 0);
+        assert_eq!(world.ids(), [1]);
+        assert_eq!(world.violations, Vec::<String>::new());
+        assert_eq!(driver.left_behind, 0);
+        // And it keeps trying.
+        world.realizes = true;
+        run_until(&mut world, &mut driver, "live");
+        assert_eq!(world.violations, Vec::<String>::new());
+    }
+
+    /// A flight reload builds a manager where the old one was, and it
+    /// numbers the sim's own views from one again: our id now names one of
+    /// those.
+    #[test]
+    fn a_manager_rebuilt_in_place_keeps_its_own_entries() {
+        for counter_known in [true, false] {
+            let mut world = World::new();
+            let mut driver = driver();
+            run_until(&mut world, &mut driver, "live");
+            let ours = id_of(&driver);
+            if !counter_known {
+                driver.owner_ids = None;
+            }
+            // Three of the sim's own this time, one under our id.
+            world.rebuild_manager(3);
+            assert!(world.entry(ours).is_some());
+            let before = world.calls.len();
+            run_until(&mut world, &mut driver, "lost");
+            assert_eq!(
+                &world.calls[before..],
+                &[] as &[String],
+                "nothing asked of the engine about an entry that is not ours"
+            );
+            assert_eq!(world.ids(), [1, 2, 3]);
+            assert_eq!(driver.left_behind, 0);
+            run_until(&mut world, &mut driver, "live");
+            assert_eq!(id_of(&driver), 4);
+            assert_eq!(world.violations, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn another_managers_updates_drop_the_view_only_when_its_own_is_long_gone() {
+        let mut world = World::new();
+        let mut driver = driver();
+        run_until(&mut world, &mut driver, "live");
+        let other = world.other_manager() as *mut c_void;
+        for _ in 0..3 {
+            for _ in 0..OWNER_MISSED_UPDATES - 1 {
+                let _ = driver.step(other);
+            }
+            assert_eq!(driver.phase_name(), "live");
+            // Its own manager updates in between: it was only slow.
+            frame(&mut world, &mut driver);
+        }
+        let before = world.calls.len();
+        for _ in 0..OWNER_MISSED_UPDATES {
+            let _ = driver.step(other);
+        }
+        assert_eq!(driver.phase_name(), "lost");
+        assert_eq!(world.calls.len(), before, "nothing is left to erase");
+        assert_eq!(driver.left_behind, 0);
+    }
+
+    /// The sim's update writes the main view's size into every entry's view
+    /// when the main view is resized.
+    #[test]
+    fn a_view_the_sim_resized_is_made_again() {
+        let mut world = World::new();
+        let mut driver = driver();
+        run_until(&mut world, &mut driver, "live");
+        let first = id_of(&driver);
+        world.resize(1920, 1080);
+        frame(&mut world, &mut driver);
+        assert_eq!(world.view_size(first), Some((1920, 1080)));
+        run_until(&mut world, &mut driver, "lost");
+        assert!(world.entry(first).is_none(), "the resized view was erased");
+        run_until(&mut world, &mut driver, "live");
+        let second = id_of(&driver);
+        assert_eq!(world.view_size(second), Some((NOSE_WIDTH, NOSE_HEIGHT)));
+        assert_eq!(world.slots_taken(), 2);
+        assert_eq!(world.violations, Vec::<String>::new());
+    }
+
+    /// A flight reload under a manager that stays: the camera node goes,
+    /// the entry and its slot do not.
+    #[test]
+    fn a_view_whose_scene_was_unloaded_is_erased_and_made_again() {
+        let mut world = World::new();
+        let mut driver = driver();
+        run_until(&mut world, &mut driver, "live");
+        let first = id_of(&driver);
+        world.unload_scene();
+        run_until(&mut world, &mut driver, "lost");
+        assert!(world.entry(first).is_none());
+        assert_eq!(driver.left_behind, 0);
+        assert_eq!(world.violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_view_whose_slot_went_to_another_entry_is_left_alone() {
+        let mut world = World::new();
+        let mut driver = driver();
+        run_until(&mut world, &mut driver, "live");
+        let ours = id_of(&driver);
+        let taker = world.reassign_view(ours);
+        let before = world.calls.len();
+        run_until(&mut world, &mut driver, "lost");
+        assert_eq!(
+            &world.calls[before..],
+            &[] as &[String],
+            "closing or erasing would have hit the other entry's view"
+        );
+        assert_eq!(driver.left_behind, 1);
+        assert_eq!(world.view_open(taker), Some(true));
+        assert_eq!(world.violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn entries_it_cannot_give_back_stop_the_driver_before_the_sim_runs_out_of_views() {
+        let mut world = World::new();
+        let mut driver = driver();
+        for _ in 0..LEFT_BEHIND_LIMIT {
+            run_until(&mut world, &mut driver, "live");
+            let ours = id_of(&driver);
+            world.reassign_view(ours);
+            for _ in 0..SUSPECT_FRAMES {
+                frame(&mut world, &mut driver);
+            }
+        }
+        assert_eq!(driver.phase_name(), "stopped");
+        assert!(driver.status_note.starts_with(DISABLED_NOTE));
+        let creates = world.count("create");
+        for _ in 0..2 * RETRY_MAX {
+            frame(&mut world, &mut driver);
+        }
+        assert_eq!(world.count("create"), creates);
+        assert_eq!(world.violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_view_layout_that_moved_stops_the_driver_with_nothing_left_behind() {
+        let mut world = World::new();
+        world.sizes_views = false;
+        let mut driver = driver();
+        run_until(&mut world, &mut driver, "stopped");
+        assert!(driver.status_note.starts_with(DISABLED_NOTE));
+        assert_eq!(world.ids(), [1]);
+        assert_eq!(world.slots_taken(), 1);
+        assert_eq!(driver.left_behind, 0);
+        assert_eq!(world.violations, Vec::<String>::new());
+        let _ = MAIN_SIZE;
     }
 }

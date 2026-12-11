@@ -12,11 +12,6 @@ pub const ACTIVATE_ENTRY: u32 = 0x0121_56A0;
 pub const CREATE_ENTRY: u32 = 0x0121_6AF0;
 pub const ERASE_ENTRY: u32 = 0x0121_6720;
 pub const SET_POSITION: u32 = 0x0415_3080;
-/// `attach_child(parent, handle, keep_world)` and `detach_node(node, keep_children, keep_world)`.
-/// Recorded for this image. The driver calls them only when the bytes at the
-/// RVA look like a function; otherwise the camera stays on its original parent.
-pub const ATTACH_CHILD: u32 = 0x0414_DA80;
-pub const DETACH_NODE: u32 = 0x0415_2DC0;
 pub const SET_UP: u32 = 0x041C_2B50;
 pub const SET_TARGET: u32 = 0x041C_2B30;
 pub const SET_FOV: u32 = 0x041C_2B00;
@@ -35,6 +30,14 @@ pub const CREATE_PROLOGUE: &[u8] = &[0x48, 0x89, 0x5C, 0x24, 0x08];
 /// Renderer holds a pointer to the eight scene views here.
 pub const RENDERER_VIEW_ARRAY: u64 = 2752;
 pub const VIEW_SLOTS: usize = 8;
+
+/// The manager numbers its entries from this counter: `create_entry` adds
+/// one (`inc qword [manager+0xA8]`) and hands the new value out as the id.
+/// So an id means nothing outside the manager instance that issued it: a
+/// manager built later numbers the sim's own views from the start again.
+/// The `create_entry` template holds the offset, so a build it matches has
+/// it here.
+pub const MANAGER_ID_COUNTER: u64 = 0xA8;
 
 /// Entry hash table at `manager+88`: count, bucket count, head pointer.
 pub const ENTRY_TABLE: u64 = 88;

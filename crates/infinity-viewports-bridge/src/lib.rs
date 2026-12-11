@@ -1,6 +1,14 @@
 // Copyright (c) 2026 Infinity Simulations LLC.
 // SPDX-License-Identifier: MIT
 
+// The service thread catches a panic and stops the bridge, leaving the sim
+// running. Without unwinding there is nothing to catch: a panic ends the
+// sim.
+#[cfg(panic = "abort")]
+compile_error!(
+    "infinity-viewports-bridge runs inside the sim and must be built with panic = \"unwind\""
+);
+
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,21 +31,11 @@ static STARTING: AtomicBool = AtomicBool::new(false);
 /// unload the bridge cleanly on a teardown command.
 static MODULE: AtomicUsize = AtomicUsize::new(0);
 
-/// This DLL's own path on disk (the manager injects a per-build copy, so its
-/// folder is that build's), or `None` before `DllMain` has run.
-pub(crate) fn module_path() -> Option<std::path::PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
-    let module = MODULE.load(Ordering::Acquire);
-    if module == 0 {
-        return None;
-    }
-    let mut buf = [0u16; 1024];
-    let n = unsafe { GetModuleFileNameW(Some(HMODULE(module as *mut c_void)), &mut buf) };
-    let wide = buf.get(..n as usize).filter(|w| !w.is_empty())?;
-    Some(std::path::PathBuf::from(std::ffi::OsString::from_wide(
-        wide,
-    )))
+/// This DLL's module handle as an address, or 0 before `DllMain` has run.
+/// Its files (log, breadcrumbs) go next to it: the manager injects a
+/// per-build copy, so that folder is this build's.
+pub(crate) fn module() -> usize {
+    MODULE.load(Ordering::Acquire)
 }
 
 /// Unload the bridge DLL and exit the calling (service) thread. Never returns.

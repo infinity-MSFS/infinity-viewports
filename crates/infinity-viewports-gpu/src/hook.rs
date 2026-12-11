@@ -41,13 +41,15 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use infinity_viewports_diag::event;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RENDER_TARGET_VIEW_DESC,
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12CreateDevice, ID3D12CommandAllocator,
-    ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12CreateDevice, ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList,
+    ID3D12Resource,
 };
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -87,18 +89,24 @@ const SRV_STATES: u32 = 0x40 | 0x80;
 /// `D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY`: a split barrier's first half —
 /// the resource is NOT in `StateAfter` until the matching END_ONLY.
 const BARRIER_FLAG_BEGIN_ONLY: u32 = 0x1;
+/// `D3D12_RESOURCE_BARRIER_FLAG_END_ONLY`: a split barrier's second half.
+/// Between the two halves the resource is in neither state, and no other
+/// transition of it may be recorded.
+const BARRIER_FLAG_END_ONLY: u32 = 0x2;
 /// `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`.
 const ALL_SUBRESOURCES: u32 = 0xFFFF_FFFF;
 
 /// `ID3D12GraphicsCommandList::ResourceBarrier` signature.
 type ResourceBarrierFn = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER);
-/// `ID3D12Device::CreateRenderTargetView` signature. The destination handle is passed by value.
+/// `ID3D12Device::CreateRenderTargetView` signature. The destination handle
+/// is passed by value, and the method returns nothing (`void` in `d3d12.h`):
+/// whatever is in the return register afterwards is not a result.
 type CreateRtvFn = unsafe extern "system" fn(
     *mut c_void,
     *mut c_void,
     *const D3D12_RENDER_TARGET_VIEW_DESC,
     D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> windows::core::HRESULT;
+);
 /// `ID3D12GraphicsCommandList::Close` signature.
 type CloseFn = unsafe extern "system" fn(*mut c_void) -> windows::core::HRESULT;
 /// `ID3D12GraphicsCommandList::Reset` signature.
@@ -138,32 +146,164 @@ type CreatePlacedFn = unsafe extern "system" fn(
 ) -> windows::core::HRESULT;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
-// Address of each swapped vtable slot (the `*mut usize` entry), recorded at
-// install so teardown can write the original pointer straight back.
-static CCR_ENTRY: AtomicUsize = AtomicUsize::new(0);
-static CPR_ENTRY: AtomicUsize = AtomicUsize::new(0);
-static RB_ENTRY: AtomicUsize = AtomicUsize::new(0);
-
-static CCR_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static CPR_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static RB_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static RB_CALLS: AtomicU64 = AtomicU64::new(0);
-static CRTV_ENTRY: AtomicUsize = AtomicUsize::new(0);
-static CRTV_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static CLOSE_ENTRY: AtomicUsize = AtomicUsize::new(0);
-static CLOSE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static RESET_ENTRY: AtomicUsize = AtomicUsize::new(0);
-static RESET_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static OM_ENTRY: AtomicUsize = AtomicUsize::new(0);
-static OM_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+/// One vtable slot a hook goes into.
+struct Slot {
+    /// Address of the vtable entry while our hook is in it, 0 otherwise.
+    entry: AtomicUsize,
+    /// What the entry held before the hook. Kept after the hook is taken
+    /// out: a hook call already running still forwards to it.
+    original: AtomicUsize,
+}
+
+static CCR: Slot = Slot::new();
+static CPR: Slot = Slot::new();
+static CRTV: Slot = Slot::new();
+static RB: Slot = Slot::new();
+static CLOSE: Slot = Slot::new();
+static RESET: Slot = Slot::new();
+static OM: Slot = Slot::new();
+
+impl Slot {
+    const fn new() -> Slot {
+        Slot {
+            entry: AtomicUsize::new(0),
+            original: AtomicUsize::new(0),
+        }
+    }
+
+    /// The function the hook forwards to.
+    fn original(&self) -> usize {
+        self.original.load(Ordering::Acquire)
+    }
+
+    /// Puts `hook` into entry `index` of `object`'s vtable and returns what
+    /// the entry held. The vtable is shared by every instance of the class,
+    /// so this hooks all of them.
+    unsafe fn swap(&self, object: *mut c_void, index: usize, hook: usize) -> Result<usize, String> {
+        unsafe {
+            let vtable = *(object as *const *mut usize);
+            let entry = vtable.add(index);
+            let mut old = PAGE_PROTECTION_FLAGS::default();
+            VirtualProtect(
+                entry as *const c_void,
+                size_of::<usize>(),
+                PAGE_EXECUTE_READWRITE,
+                &mut old,
+            )
+            .map_err(|e| format!("VirtualProtect(rw): {e}"))?;
+            let slot = AtomicUsize::from_ptr(entry);
+            let found = slot.load(Ordering::SeqCst);
+            let swapped = if found == hook {
+                // Our hook is still in the slot (an earlier restore could
+                // not write). `original` already holds what it forwards to;
+                // taking the slot's value for it would make the hook call
+                // itself.
+                if self.original() == 0 {
+                    Err("the slot holds our hook but no original is recorded".to_string())
+                } else {
+                    Ok(())
+                }
+            } else {
+                // Before the swap, not after: the sim's render threads call
+                // through this slot thousands of times a second, and one
+                // that lands in the hook before `original` is set would
+                // forward to address zero.
+                self.original.store(found, Ordering::SeqCst);
+                slot.compare_exchange(found, hook, Ordering::SeqCst, Ordering::SeqCst)
+                    .map(|_| ())
+                    .map_err(|_| "the slot changed while it was being hooked".to_string())
+            };
+            if swapped.is_ok() {
+                self.entry.store(entry as usize, Ordering::Release);
+            }
+            let mut restored = PAGE_PROTECTION_FLAGS::default();
+            let _ = VirtualProtect(
+                entry as *const c_void,
+                size_of::<usize>(),
+                old,
+                &mut restored,
+            );
+            swapped.map(|()| self.original())
+        }
+    }
+
+    /// Writes the original back, but only over our own hook: one that
+    /// someone chained after ours stays (it still calls ours, which still
+    /// forwards). `None` when the slot was never swapped, otherwise whether
+    /// it now holds the original.
+    unsafe fn restore(&self, hook: usize) -> Option<bool> {
+        // Taken out either way, so a second restore does nothing.
+        let entry = self.entry.swap(0, Ordering::AcqRel);
+        let original = self.original();
+        if entry == 0 || original == 0 {
+            return None;
+        }
+        unsafe {
+            let p = entry as *mut usize;
+            let mut old = PAGE_PROTECTION_FLAGS::default();
+            if VirtualProtect(
+                p as *const c_void,
+                size_of::<usize>(),
+                PAGE_EXECUTE_READWRITE,
+                &mut old,
+            )
+            .is_err()
+            {
+                return Some(false);
+            }
+            let ok = AtomicUsize::from_ptr(p)
+                .compare_exchange(hook, original, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+            let mut restored = PAGE_PROTECTION_FLAGS::default();
+            let _ = VirtualProtect(p as *const c_void, size_of::<usize>(), old, &mut restored);
+            Some(ok)
+        }
+    }
+}
+
+/// Sim threads inside the original of a resource-creation hook right now.
+///
+/// A hook calls the original and then returns through this module, so the
+/// module must not be unloaded while a call is inside. The command-list
+/// originals return in microseconds and a fixed wait covers them; creating
+/// a resource can take the driver long enough that only a count does.
+static CREATING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts the calling thread into [`CREATING`] until it is dropped.
+struct Creating;
+
+impl Creating {
+    fn enter() -> Creating {
+        CREATING.fetch_add(1, Ordering::AcqRel);
+        Creating
+    }
+}
+
+impl Drop for Creating {
+    fn drop(&mut self) {
+        CREATING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Resource-creation calls still inside the original ([`CREATING`]).
+pub fn creations_in_flight() -> usize {
+    CREATING.load(Ordering::Acquire)
+}
 
 /// Distinct render-target / depth-stencil resource descriptions observed, either
 /// at creation or (the persistent ones) via `ResourceBarrier` transitions.
 /// Bounded; the hook never blocks a sim thread (it `try_lock`s and skips on
 /// contention — a missed record is recovered next time).
 static INVENTORY: Mutex<Vec<RtEntry>> = Mutex::new(Vec::new());
-/// Resource pointers already `GetDesc`'d from a barrier, so we do it once each.
+/// Resource pointers already `GetDesc`'d from a barrier, so we do it once
+/// each. A pointer says nothing once its resource is freed (the next one
+/// allocated there is taken for it), so the set is started again whenever
+/// the hooks wake ([`wake`]) and when it is full.
 static SEEN: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+/// Pointers [`SEEN`] holds before it is started again.
+const MAX_SEEN: usize = 16384;
 
 /// One distinct render-target / depth-stencil resource signature.
 #[derive(Clone, Copy, Debug)]
@@ -174,9 +314,23 @@ pub struct RtEntry {
     pub flags: u32,
     pub samples: u32,
     pub dimension: u8,
-    /// Seen bound/transitioned during live rendering (not just created).
-    pub live: bool,
-    pub count: u64,
+    /// Resources like this created since the hooks went in.
+    pub created: u64,
+    /// Distinct resources like this seen transitioned during rendering
+    /// since [`SEEN`] was last started: in use now, not just created once.
+    pub sighted: u64,
+}
+
+impl RtEntry {
+    /// Seen in use during rendering (not just created).
+    pub fn live(&self) -> bool {
+        self.sighted != 0
+    }
+
+    /// How many there are, as far as was seen: created or in use.
+    pub fn count(&self) -> u64 {
+        self.created.max(self.sighted)
+    }
 }
 
 /// Snapshot the render-target inventory.
@@ -190,9 +344,11 @@ pub fn resource_barrier_calls() -> u64 {
     RB_CALLS.load(Ordering::Relaxed)
 }
 
-/// Merge one render-target/depth-stencil signature into the inventory.
+/// Merge one render-target/depth-stencil signature into the inventory:
+/// a creation, or (`live`) a first sighting in a barrier.
 fn record(format: u32, width: u32, height: u32, flags: u32, samples: u32, dim: u8, live: bool) {
     if let Ok(mut inv) = INVENTORY.try_lock() {
+        let (created, sighted) = if live { (0, 1) } else { (1, 0) };
         if let Some(e) = inv.iter_mut().find(|e| {
             e.format == format
                 && e.width == width
@@ -201,8 +357,8 @@ fn record(format: u32, width: u32, height: u32, flags: u32, samples: u32, dim: u
                 && e.samples == samples
                 && e.dimension == dim
         }) {
-            e.count += 1;
-            e.live |= live;
+            e.created += created;
+            e.sighted += sighted;
         } else if inv.len() < 256 {
             inv.push(RtEntry {
                 format,
@@ -211,10 +367,31 @@ fn record(format: u32, width: u32, height: u32, flags: u32, samples: u32, dim: u
                 flags,
                 samples,
                 dimension: dim,
-                live,
-                count: 1,
+                created,
+                sighted,
             });
         }
+    }
+}
+
+/// Starts [`SEEN`] again, and with it the inventory's count of resources
+/// in use: every resource still transitioning is seen, and counted, afresh.
+/// Never blocks: with the inventory busy its counts run high until the
+/// next time.
+fn restart_sightings(seen: &mut HashSet<usize>) {
+    seen.clear();
+    if let Ok(mut inv) = INVENTORY.try_lock() {
+        inv.iter_mut().for_each(|e| e.sighted = 0);
+    }
+}
+
+/// Called by whatever is about to make [`active`] true, before it does:
+/// what the command-list hooks remember from before the idle spell is
+/// about command lists since reset and resources since freed, unseen.
+pub(crate) fn wake() {
+    crate::cloud::reset_lists();
+    if let Ok(mut seen) = SEEN.lock() {
+        restart_sightings(seen.get_or_insert_with(HashSet::new));
     }
 }
 
@@ -259,9 +436,9 @@ unsafe extern "system" fn ccr_hook(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> windows::core::HRESULT {
+    let _creating = Creating::enter();
     record_resource(desc);
-    let orig: CreateCommittedFn =
-        unsafe { core::mem::transmute(CCR_ORIGINAL.load(Ordering::Acquire)) };
+    let orig: CreateCommittedFn = unsafe { core::mem::transmute(CCR.original()) };
     unsafe { orig(this, hp, hf, desc, st, cv, riid, ppv) }
 }
 
@@ -276,9 +453,9 @@ unsafe extern "system" fn cpr_hook(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> windows::core::HRESULT {
+    let _creating = Creating::enter();
     record_resource(desc);
-    let orig: CreatePlacedFn =
-        unsafe { core::mem::transmute(CPR_ORIGINAL.load(Ordering::Acquire)) };
+    let orig: CreatePlacedFn = unsafe { core::mem::transmute(CPR.original()) };
     unsafe { orig(this, heap, off, desc, st, cv, riid, ppv) }
 }
 
@@ -287,10 +464,14 @@ unsafe extern "system" fn cpr_hook(
 /// install into a live sim once hung it), so its hooks run on every barrier,
 /// bind, close and reset of every frame even with the FLIR off. While idle
 /// they forward straight to the original: two atomic loads, no lock.
-/// `crate::stream::start_stream` clears the cloud latch state before this
-/// turns true again, so nothing latched while idle is acted on.
+/// Whatever makes this true again (`crate::stream::start_stream`,
+/// `crate::capture::request_layer_scan`) calls [`wake`] first, so nothing
+/// remembered from before the idle spell is acted on.
+///
+/// Never again once the sim's device is removed: nothing recorded after
+/// that will run, and the sim is about to go.
 fn active() -> bool {
-    crate::stream::stream_active() || crate::capture::scan_pending()
+    (crate::stream::stream_active() || crate::capture::scan_pending()) && !crate::device::removed()
 }
 
 /// Our replacement `ResourceBarrier`: for each TRANSITION barrier, read the
@@ -305,9 +486,8 @@ unsafe extern "system" fn rb_hook(
 ) {
     // Barriers recorded for the post-merge copy must not re-enter the copy;
     // with nothing streaming there is nothing to look at.
+    let orig: ResourceBarrierFn = unsafe { core::mem::transmute(RB.original()) };
     if crate::cloud::copying() || !active() {
-        let orig: ResourceBarrierFn =
-            unsafe { core::mem::transmute(RB_ORIGINAL.load(Ordering::Acquire)) };
         unsafe { orig(this, num, barriers) };
         return;
     }
@@ -316,7 +496,8 @@ unsafe extern "system" fn rb_hook(
     // The post-merge copy stays armed across barriers on other resources.
     crate::cloud::forget(this);
     RB_CALLS.fetch_add(1, Ordering::Relaxed);
-    let mut pass_ended: Option<u32> = None;
+    // (flags, state_before) of the barrier that ends the cloud pass.
+    let mut pass_ended: Option<(u32, u32)> = None;
     let scan_pending = crate::capture::scan_pending();
     let stream_active = crate::stream::stream_active();
     // (resource, subresource, state_after) to copy once the original has run.
@@ -339,17 +520,21 @@ unsafe extern "system" fn rb_hook(
             // colour is still in that state; the copy has to run before this
             // transition. One match per call is enough.
             if pass_ended.is_none() && crate::cloud::barrier_ends_pass(this, res_ptr) {
-                pass_ended = Some(unsafe { *((b as *const u8).add(20) as *const u32) });
+                pass_ended = Some(unsafe {
+                    (
+                        *((b as *const u8).add(4) as *const u32),
+                        *((b as *const u8).add(20) as *const u32),
+                    )
+                });
             }
             // GetDesc once per distinct resource pointer.
             let first_seen = match SEEN.try_lock() {
                 Ok(mut g) => {
                     let set = g.get_or_insert_with(HashSet::new);
-                    if set.len() < 16384 {
-                        set.insert(res_ptr)
-                    } else {
-                        false
+                    if set.len() >= MAX_SEEN {
+                        restart_sightings(set);
                     }
+                    set.insert(res_ptr)
                 }
                 Err(_) => false,
             };
@@ -379,11 +564,14 @@ unsafe extern "system" fn rb_hook(
             }
         }
     }
-    if let Some(state_before) = pass_ended {
-        unsafe { crate::cloud::flush_pending(this, state_before) };
+    match pass_ended {
+        // The second half of a split barrier: the colour is mid-transition,
+        // where a copy's own transitions are not allowed. No copy this
+        // frame.
+        Some((flags, _)) if flags & BARRIER_FLAG_END_ONLY != 0 => crate::cloud::miss_pending(this),
+        Some((_, state_before)) => unsafe { crate::cloud::flush_pending(this, state_before) },
+        None => {}
     }
-    let orig: ResourceBarrierFn =
-        unsafe { core::mem::transmute(RB_ORIGINAL.load(Ordering::Acquire)) };
     unsafe { orig(this, num, barriers) };
 
     // Record the copies AFTER the sim's barrier, so each resource really is in
@@ -419,7 +607,14 @@ unsafe extern "system" fn rb_hook(
 /// barrier naming every subresource, or subresource 0 of a texture that has
 /// no other (one mip, one slice, and not a depth-stencil, whose stencil is a
 /// second plane).
+///
+/// And only a single-sampled 2D texture can be copied into a buffer at all:
+/// recording that copy for a multisampled one is an invalid command, which
+/// the device answers by removing itself.
 fn capture_ok(d: &D3D12_RESOURCE_DESC, subresource: u32) -> bool {
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 {
+        return false;
+    }
     if subresource == ALL_SUBRESOURCES {
         return true;
     }
@@ -428,20 +623,43 @@ fn capture_ok(d: &D3D12_RESOURCE_DESC, subresource: u32) -> bool {
 }
 
 /// Our replacement `CreateRenderTargetView`: create the view, then remember it
-/// when it is a nose-sized cloud-merge target. The original is the saved
-/// function pointer, so a redirect that creates a view does not recurse.
+/// when it is a nose-sized cloud-merge target.
 unsafe extern "system" fn crtv_hook(
     this: *mut c_void,
     resource: *mut c_void,
     desc: *const D3D12_RENDER_TARGET_VIEW_DESC,
     dest: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> windows::core::HRESULT {
-    let orig: CreateRtvFn = unsafe { core::mem::transmute(CRTV_ORIGINAL.load(Ordering::Acquire)) };
-    let hr = unsafe { orig(this, resource, desc, dest) };
-    if hr.is_ok() && dest.ptr != 0 {
+) {
+    let _creating = Creating::enter();
+    let orig: CreateRtvFn = unsafe { core::mem::transmute(CRTV.original()) };
+    unsafe { orig(this, resource, desc, dest) };
+    if dest.ptr != 0 {
         crate::cloud::note_created(this, resource, desc, dest.ptr);
     }
-    hr
+}
+
+/// Creates a render-target view on `device` through the unhooked method, so
+/// the cloud redirect's own view is not taken for one of the sim's.
+///
+/// False when there is no original to call (the hooks were never installed).
+///
+/// # Safety
+/// `device` must be a device whose `CreateRenderTargetView` came through
+/// [`crtv_hook`] (its vtable is the hooked one), `resource` a live resource
+/// of that device, and `dest` a descriptor of one of its RTV heaps.
+pub(crate) unsafe fn create_rtv_unhooked(
+    device: *mut c_void,
+    resource: *mut c_void,
+    desc: &D3D12_RENDER_TARGET_VIEW_DESC,
+    dest: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let original = CRTV.original();
+    if original == 0 {
+        return false;
+    }
+    let orig: CreateRtvFn = unsafe { core::mem::transmute(original) };
+    unsafe { orig(device, resource, desc, dest) };
+    true
 }
 
 /// Our replacement `Close`: the cloud pass has finished drawing. Copy the
@@ -450,7 +668,7 @@ unsafe extern "system" fn close_hook(this: *mut c_void) -> windows::core::HRESUL
     if active() {
         unsafe { crate::cloud::flush_target(this) };
     }
-    let orig: CloseFn = unsafe { core::mem::transmute(CLOSE_ORIGINAL.load(Ordering::Acquire)) };
+    let orig: CloseFn = unsafe { core::mem::transmute(CLOSE.original()) };
     unsafe { orig(this) }
 }
 
@@ -466,7 +684,7 @@ unsafe extern "system" fn reset_hook(
         crate::cloud::drop_pending(this);
         crate::cloud::forget(this);
     }
-    let orig: ResetFn = unsafe { core::mem::transmute(RESET_ORIGINAL.load(Ordering::Acquire)) };
+    let orig: ResetFn = unsafe { core::mem::transmute(RESET.original()) };
     unsafe { orig(this, alloc, pso) }
 }
 
@@ -479,7 +697,7 @@ unsafe extern "system" fn om_hook(
     single: i32,
     depth: *const D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let orig: OmSetFn = unsafe { core::mem::transmute(OM_ORIGINAL.load(Ordering::Acquire)) };
+    let orig: OmSetFn = unsafe { core::mem::transmute(OM.original()) };
     if !active() {
         unsafe { orig(this, count, handles, single, depth) };
         return;
@@ -487,130 +705,79 @@ unsafe extern "system" fn om_hook(
     unsafe { crate::cloud::on_om(this, count, handles, single, depth, orig) };
 }
 
-/// Swap one vtable slot of a COM object to `hook_addr`, returning the original
-/// slot value. The object's vtable is shared process-wide, so this installs the
-/// hook for every instance of that interface.
-unsafe fn swap_slot(
-    obj_raw: *mut c_void,
-    slot: usize,
-    hook_addr: usize,
-) -> Result<(usize, usize), String> {
-    unsafe {
-        let vtable = *(obj_raw as *const *mut usize);
-        let entry = vtable.add(slot);
-        let original = *entry;
-        let mut old = PAGE_PROTECTION_FLAGS::default();
-        VirtualProtect(
-            entry as *const c_void,
-            size_of::<usize>(),
-            PAGE_EXECUTE_READWRITE,
-            &mut old,
-        )
-        .map_err(|e| format!("VirtualProtect(rw): {e}"))?;
-        *entry = hook_addr;
-        let mut restored = PAGE_PROTECTION_FLAGS::default();
-        let _ = VirtualProtect(
-            entry as *const c_void,
-            size_of::<usize>(),
-            old,
-            &mut restored,
-        );
-        Ok((entry as usize, original))
+/// Every slot [`install_hooks`] swaps, with the hook that goes into it.
+fn hooked_slots() -> [(&'static Slot, usize); 7] {
+    [
+        (&CCR, ccr_hook as CreateCommittedFn as usize),
+        (&CPR, cpr_hook as CreatePlacedFn as usize),
+        (&CRTV, crtv_hook as CreateRtvFn as usize),
+        (&RB, rb_hook as ResourceBarrierFn as usize),
+        (&CLOSE, close_hook as CloseFn as usize),
+        (&RESET, reset_hook as ResetFn as usize),
+        (&OM, om_hook as OmSetFn as usize),
+    ]
+}
+
+/// What became of the hooked slots when the hooks were taken out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Restored {
+    /// Slots that held a hook of ours.
+    pub hooked: u32,
+    /// Of those, the ones that hold the sim's own function again.
+    pub restored: u32,
+}
+
+impl Restored {
+    /// Whether nothing in the sim points into this module any more. When
+    /// not, someone chained a hook over ours (or a slot could not be
+    /// written), calls still arrive here, and the module must stay loaded.
+    pub fn complete(&self) -> bool {
+        self.restored == self.hooked
     }
 }
 
-/// Write `original` back into a swapped slot, but only if it still holds our
-/// hook (so a foreign hook chained after us is never clobbered). Returns whether
-/// the slot was restored.
-unsafe fn restore_slot(entry: usize, hook_addr: usize, original: usize) -> bool {
-    if entry == 0 || original == 0 {
-        return false;
-    }
-    unsafe {
-        let p = entry as *mut usize;
-        let mut old = PAGE_PROTECTION_FLAGS::default();
-        if VirtualProtect(
-            p as *const c_void,
-            size_of::<usize>(),
-            PAGE_EXECUTE_READWRITE,
-            &mut old,
+impl std::fmt::Display for Restored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "restored {} of {} hooked vtable slots",
+            self.restored, self.hooked
         )
-        .is_err()
-        {
-            return false;
-        }
-        let atomic = AtomicUsize::from_ptr(p);
-        let ok = atomic
-            .compare_exchange(hook_addr, original, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
-        let mut restored = PAGE_PROTECTION_FLAGS::default();
-        let _ = VirtualProtect(p as *const c_void, size_of::<usize>(), old, &mut restored);
-        ok
     }
 }
 
-/// Restore every hooked vtable slot to the pointer the sim shipped and mark the
-/// hooks uninstalled. Idempotent. The shared process-wide vtables are left
-/// exactly as found, so the render path is intact and the hooks can be
-/// reinstalled later (a fresh `install_present`). Callers must drain in-flight
-/// hook calls (a few presents) before unloading the module.
-/// Write every swapped slot back, then forget the bookkeeping so a later
-/// install records the pointer it actually finds. Slots that were never swapped
-/// (entry is 0) contribute nothing.
-unsafe fn restore_installed_slots() -> u32 {
-    unsafe {
-        restore_one(
-            &CCR_ENTRY,
-            &CCR_ORIGINAL,
-            ccr_hook as CreateCommittedFn as usize,
-        ) + restore_one(
-            &CPR_ENTRY,
-            &CPR_ORIGINAL,
-            cpr_hook as CreatePlacedFn as usize,
-        ) + restore_one(
-            &RB_ENTRY,
-            &RB_ORIGINAL,
-            rb_hook as ResourceBarrierFn as usize,
-        ) + restore_one(
-            &CRTV_ENTRY,
-            &CRTV_ORIGINAL,
-            crtv_hook as CreateRtvFn as usize,
-        ) + restore_one(
-            &CLOSE_ENTRY,
-            &CLOSE_ORIGINAL,
-            close_hook as CloseFn as usize,
-        ) + restore_one(
-            &RESET_ENTRY,
-            &RESET_ORIGINAL,
-            reset_hook as ResetFn as usize,
-        ) + restore_one(&OM_ENTRY, &OM_ORIGINAL, om_hook as OmSetFn as usize)
-    }
-}
-
-unsafe fn restore_one(entry: &AtomicUsize, original: &AtomicUsize, hook: usize) -> u32 {
-    let ok = unsafe {
-        restore_slot(
-            entry.load(Ordering::Acquire),
-            hook,
-            original.load(Ordering::Acquire),
-        )
+/// Writes every swapped slot back ([`Slot::restore`]). The hooks stay
+/// callable afterwards: one still in a slot, or already entered, forwards to
+/// the original as before.
+unsafe fn restore_installed_slots() -> Restored {
+    let mut out = Restored {
+        hooked: 0,
+        restored: 0,
     };
-    // Drop the slot address so a second restore is a no-op. Keep the original
-    // function pointer: a hook call already in flight still tail-calls it.
-    entry.store(0, Ordering::Release);
-    u32::from(ok)
-}
-
-pub fn uninstall_hooks() -> String {
-    if !INSTALLED.swap(false, Ordering::AcqRel) {
-        return "hooks were not installed".into();
+    for (slot, hook) in hooked_slots() {
+        if let Some(restored) = unsafe { slot.restore(hook) } {
+            out.hooked += 1;
+            out.restored += u32::from(restored);
+        }
     }
-    let n = unsafe { restore_installed_slots() };
-    format!("restored {n}/{HOOKED_SLOTS} hooked vtable slots; render path left as found")
+    out
 }
 
-/// Vtable slots [`install_hooks`] swaps.
-const HOOKED_SLOTS: u32 = 7;
+/// Takes the hooks out of the sim's vtables. Idempotent. Before unloading
+/// the module, check [`Restored::complete`], wait for
+/// [`creations_in_flight`] to reach zero, and then a moment more for the
+/// calls that are not counted.
+pub fn uninstall_hooks() -> Restored {
+    if !INSTALLED.swap(false, Ordering::AcqRel) {
+        return Restored {
+            hooked: 0,
+            restored: 0,
+        };
+    }
+    let restored = unsafe { restore_installed_slots() };
+    event!("gpu hooks out: {restored}");
+    restored
+}
 
 /// Install the D3D12 vtable hooks. Idempotent. Returns a description on
 /// success, or a reason string on failure.
@@ -627,11 +794,12 @@ pub fn install_hooks(step: &mut dyn FnMut(&str)) -> Result<String, String> {
     match unsafe { install_inner(step) } {
         Ok(s) => Ok(s),
         Err(e) => {
-            // A partial swap must be undone. Retrying on top of our own hook
-            // would record that hook as the original and recurse.
-            let n = unsafe { restore_installed_slots() };
+            // A partial swap must be undone: half the hooks would latch
+            // state the other half never clears.
+            let undone = unsafe { restore_installed_slots() };
             INSTALLED.store(false, Ordering::Release);
-            Err(format!("{e} (rolled back {n} slots)"))
+            event!("gpu hooks failed: {e}; {undone}");
+            Err(format!("{e} ({undone})"))
         }
     }
 }
@@ -694,37 +862,17 @@ unsafe fn install_inner(step: &mut dyn FnMut(&str)) -> Result<String, String> {
         // ID3D12Device: the two resource-creation slots and the cloud
         // redirect's CreateRenderTargetView (one shared device vtable).
         step("swap device slots");
-        let (ccr_entry, ccr_orig) =
-            swap_slot(dev_raw, CCR_SLOT, ccr_hook as CreateCommittedFn as usize)?;
-        CCR_ENTRY.store(ccr_entry, Ordering::Release);
-        CCR_ORIGINAL.store(ccr_orig, Ordering::Release);
-        let (cpr_entry, cpr_orig) =
-            swap_slot(dev_raw, CPR_SLOT, cpr_hook as CreatePlacedFn as usize)?;
-        CPR_ENTRY.store(cpr_entry, Ordering::Release);
-        CPR_ORIGINAL.store(cpr_orig, Ordering::Release);
-        let (crtv_entry, crtv_orig) =
-            swap_slot(dev_raw, CRTV_SLOT, crtv_hook as CreateRtvFn as usize)?;
-        CRTV_ENTRY.store(crtv_entry, Ordering::Release);
-        CRTV_ORIGINAL.store(crtv_orig, Ordering::Release);
+        let ccr_orig = CCR.swap(dev_raw, CCR_SLOT, ccr_hook as CreateCommittedFn as usize)?;
+        let cpr_orig = CPR.swap(dev_raw, CPR_SLOT, cpr_hook as CreatePlacedFn as usize)?;
+        let crtv_orig = CRTV.swap(dev_raw, CRTV_SLOT, crtv_hook as CreateRtvFn as usize)?;
 
         // ID3D12GraphicsCommandList: ResourceBarrier (the capture point) and
         // the cloud redirect's Close / Reset / OMSetRenderTargets.
         step("swap command-list slots");
-        let (rb_entry, rb_orig) =
-            swap_slot(list_raw, RB_SLOT, rb_hook as ResourceBarrierFn as usize)?;
-        RB_ENTRY.store(rb_entry, Ordering::Release);
-        RB_ORIGINAL.store(rb_orig, Ordering::Release);
-        let (close_entry, close_orig) =
-            swap_slot(list_raw, CLOSE_SLOT, close_hook as CloseFn as usize)?;
-        CLOSE_ENTRY.store(close_entry, Ordering::Release);
-        CLOSE_ORIGINAL.store(close_orig, Ordering::Release);
-        let (reset_entry, reset_orig) =
-            swap_slot(list_raw, RESET_SLOT, reset_hook as ResetFn as usize)?;
-        RESET_ENTRY.store(reset_entry, Ordering::Release);
-        RESET_ORIGINAL.store(reset_orig, Ordering::Release);
-        let (om_entry, om_orig) = swap_slot(list_raw, OM_SLOT, om_hook as OmSetFn as usize)?;
-        OM_ENTRY.store(om_entry, Ordering::Release);
-        OM_ORIGINAL.store(om_orig, Ordering::Release);
+        let rb_orig = RB.swap(list_raw, RB_SLOT, rb_hook as ResourceBarrierFn as usize)?;
+        let close_orig = CLOSE.swap(list_raw, CLOSE_SLOT, close_hook as CloseFn as usize)?;
+        let reset_orig = RESET.swap(list_raw, RESET_SLOT, reset_hook as ResetFn as usize)?;
+        let om_orig = OM.swap(list_raw, OM_SLOT, om_hook as OmSetFn as usize)?;
 
         Ok(format!(
             "hooks installed ({owners}): CreateCommittedResource (slot {CCR_SLOT} orig {ccr_orig:#x}); CreatePlacedResource (slot {CPR_SLOT} orig {cpr_orig:#x}); CreateRenderTargetView (slot {CRTV_SLOT} orig {crtv_orig:#x}); ResourceBarrier (slot {RB_SLOT} orig {rb_orig:#x}); Close (slot {CLOSE_SLOT} orig {close_orig:#x}); Reset (slot {RESET_SLOT} orig {reset_orig:#x}); OMSetRenderTargets (slot {OM_SLOT} orig {om_orig:#x})"

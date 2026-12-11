@@ -12,6 +12,7 @@ authors.workspace = true
 build = "build.rs"
 
 [dependencies]
+infinity-viewports-diag.workspace = true
 
 [build-dependencies]
 cc.workspace = true

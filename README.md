@@ -40,8 +40,9 @@ Both DLLs can be unloaded while the sim keeps running.
   (`infinity_viewports_core.sig`). A later build that only moves those
   functions is found on inject. A build that changes the instruction bytes or
   the camera object layout is refused, and the log names the symbol that
-  failed. Parenting is optional: if those two functions are not found, the
-  camera stays on its original parent.
+  failed. So is any address, recorded or found, that the sim's own unwind
+  table does not show to be the first instruction of a function: nothing is
+  called in the middle of one.
 - **One view, fixed at 1024x576.** If DLSS or another setting changes the size
   the sim renders, frames stop and the bridge logs the sizes it saw instead.
 - **MSFS 2024 on Windows only.** MSFS 2020 is not supported.
@@ -60,6 +61,20 @@ cargo test --workspace
 
 The DLLs end up in `target/release`. Windows locks them while the sim has them
 loaded, so unload them or close the sim before rebuilding.
+
+Keep `panic = "unwind"` (the default, written out in the workspace
+`Cargo.toml`). Both DLLs catch their own panics to stop and leave the sim
+running; built with `panic = "abort"` a panic would end the sim, so they
+refuse to compile that way.
+
+The tests need no sim. Two of them stand in for it: the core's driver runs
+against a fake view manager
+([`fake_sim.rs`](crates/infinity-viewports-core/src/fake_sim.rs)), and the GPU
+hooks against a small renderer on the software adapter
+([`tests/fake_sim.rs`](crates/infinity-viewports-gpu/tests/fake_sim.rs)). The
+second also asks the D3D12 debug layer whether the hooks recorded an invalid
+command, when Windows' optional "Graphics Tools" feature is installed; without
+it that check is skipped and the rest still runs.
 
 ## Using the host library
 
@@ -163,9 +178,51 @@ core to be loaded too.
 
 ## Logs
 
-Each DLL writes a log next to itself: `infinity_viewports_core.log` and
-`infinity_viewports_bridge.log`. If no view appears, check the core log first. It
-says when the sim version is not supported.
+Each DLL writes two files next to itself, so `core` and `bridge` each have:
+
+- `infinity_viewports_<name>.log`: the log. Every run adds a header with the
+  build, the sim's process id and the date; every line has the UTC time and
+  the thread that wrote it. The file is kept across runs and moved to
+  `.prev.log` when it reaches 4 MiB. If no view appears, check the core log
+  first. It says when the sim version is not supported.
+- `infinity_viewports_<name>.crumbs`: the breadcrumbs, for when the sim
+  crashes. It is a small text file mapped into memory, so what was written to
+  it survives the sim dying on the next instruction. It has three sections:
+  `faults` (any fault the DLL saw in the sim process, with its address as
+  `exe+0x...`), `events` (views created and erased, hooks installed, streams
+  started) and `hot` (the last engine calls and frame copies, written just
+  before each is made). Lines within a section are not in order once it has
+  wrapped; sort them by the number they start with. A file left by an
+  earlier sim run is kept as `.prev.crumbs`.
+
+After a sim crash, read the `faults` section and the last lines of `hot`:
+they say whether the fault was in a call one of the DLLs was making, and
+which. The bridge log also says when the sim's D3D12 device was removed, and
+why (`DXGI_ERROR_DEVICE_HUNG` and the like).
+
+When it loads, the core logs where it found each function it calls, as
+`engine functions: update_view 0x..., ...` (offsets into the sim exe, like
+the `exe+0x...` of a fault). On a sim build other than the recorded one the
+line before them starts with `discovered`: those addresses came from a
+search, and are the first thing to check when that build misbehaves.
+
+While a stream runs, the bridge log counts its frames as
+`stream: N frames published (L read late, D dropped)`. A frame is published
+once the GPU has run its copies. `read late` counts the times that took
+longer than usual (the picture is then a frame or two further behind the
+sim), and `dropped` the frames the GPU had still not run when their buffers
+were needed again. Both stay near zero on a GPU that keeps up.
+
+### When the core turns itself off
+
+The core stops making views, and tells the host through the camera status
+note, when carrying on could harm the sim:
+
+- `engine fault: ...`: a call into the sim faulted. Nothing more is called.
+- `disabled: ...`: this sim build's layout is not the one the core knows, a
+  view could not be given back to the sim, or the core hit an internal error.
+
+A host should not inject the core again into that sim session after either.
 
 ## Code layout
 
@@ -177,6 +234,7 @@ says when the sim version is not supported.
 | `crates/infinity-viewports-gpu`      | D3D12 hooks, frame capture and streaming                   |
 | `crates/infinity-viewports-protocol` | Shared memory layout used by the host and both DLLs        |
 | `crates/infinity-viewports-shim`     | C shim that catches faults in calls into the engine        |
+| `crates/infinity-viewports-diag`     | Logs, breadcrumbs and the fault record both DLLs leave     |
 | `crates/infinity-viewports-testhost` | Command-line test tool                                     |
 
 ## License

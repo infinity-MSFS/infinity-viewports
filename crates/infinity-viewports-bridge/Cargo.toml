@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 infinity-viewports-protocol.workspace = true
 infinity-viewports-gpu.workspace = true
+infinity-viewports-diag.workspace = true
 
 [dependencies.windows]
 workspace = true

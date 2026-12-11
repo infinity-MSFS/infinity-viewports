@@ -10,10 +10,12 @@
 //! watches for liveness. The picture leaves through the video mapping
 //! (`stream:*` commands); the thermal develop happens host-side.
 
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use infinity_viewports_diag::{self as diag, event, log::LogFile};
 use infinity_viewports_gpu::Capturer;
 use infinity_viewports_protocol::{
     BridgeState, CommandCode, LogLevel, LogRecord, SharedBlock, StatusCode, StatusSnapshot,
@@ -39,71 +41,17 @@ impl Bridge {
         let shared = shared::create().ok_or(StartError::SharedBlock)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let sd = shutdown.clone();
-        // Raw pointers are not Send; hand the address across as usize.
-        let addr = shared.ptr as usize;
-        let pid = shared.pid;
+        // The service thread owns the block from here: it is the one that
+        // knows when the block can be closed.
         std::thread::Builder::new()
             .name("viewports-bridge".into())
-            .spawn(move || service_loop(addr as *mut SharedBlock, pid, sd))
+            .spawn(move || serve(shared, sd))
             .map_err(|_| StartError::Thread)?;
         Ok(Bridge { shutdown })
     }
 
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
-    }
-}
-
-/// The bridge's own log file, beside the DLL. The previous session's is kept
-/// as [`LOG_FILE_PREV`], so relaunching after a crash does not wipe the log a
-/// tester was about to send.
-const LOG_FILE: &str = "infinity_viewports_bridge.log";
-const LOG_FILE_PREV: &str = "infinity_viewports_bridge.prev.log";
-/// The file stops growing here (one line says so); the ring to the manager
-/// carries on regardless.
-const LOG_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
-
-/// A plain append-only file, written unbuffered from the service thread (never
-/// a sim thread), so every line is with the OS the moment it is logged and
-/// survives the sim dying on the next instruction — DXGI_ERROR_DEVICE_HUNG
-/// being the case this exists for.
-struct LogFile {
-    file: std::fs::File,
-    written: u64,
-    started: Instant,
-}
-
-impl LogFile {
-    fn open() -> Option<LogFile> {
-        let dll = crate::module_path()?;
-        let dir = dll.parent()?;
-        let path = dir.join(LOG_FILE);
-        let _ = std::fs::rename(&path, dir.join(LOG_FILE_PREV));
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .ok()?;
-        Some(LogFile {
-            file,
-            written: 0,
-            started: Instant::now(),
-        })
-    }
-
-    fn write(&mut self, level: LogLevel, tag: &str, msg: &str) {
-        use std::io::Write;
-        if self.written >= LOG_FILE_MAX_BYTES {
-            return;
-        }
-        let t = self.started.elapsed().as_secs_f64();
-        let mut line = format!("{t:10.3} {:<5} [{tag}] {msg}\r\n", level_name(level));
-        self.written += line.len() as u64;
-        if self.written >= LOG_FILE_MAX_BYTES {
-            line.push_str("log file size cap reached; further lines go to the manager only\r\n");
-        }
-        let _ = self.file.write_all(line.as_bytes());
     }
 }
 
@@ -117,8 +65,14 @@ fn level_name(level: LogLevel) -> &'static str {
     }
 }
 
-/// Appends structured records to the bridge→host log ring with a monotonic
-/// seq, and to [`LogFile`] when it could be opened.
+/// Writes each record to the bridge's own log file, beside the DLL, and to
+/// the bridge→host log ring with a monotonic seq.
+///
+/// The file is written unbuffered from the service thread (never a sim
+/// thread), so every line is with the OS the moment it is logged and
+/// survives the sim dying on the next instruction — DXGI_ERROR_DEVICE_HUNG
+/// being the case this exists for. The ring only reaches a manager that is
+/// still reading it.
 struct Logger {
     block: *const SharedBlock,
     seq: u64,
@@ -127,8 +81,14 @@ struct Logger {
 
 impl Logger {
     fn log(&mut self, level: LogLevel, tag: &str, msg: &str) {
+        // What went wrong also goes to the breadcrumbs, which a crash
+        // report always has. The routine lines would push the rare ones
+        // out of that small file.
+        if level as u8 >= LogLevel::Warn as u8 {
+            event!("{} {tag}: {msg}", level_name(level));
+        }
         if let Some(f) = self.file.as_mut() {
-            f.write(level, tag, msg);
+            f.line(level_name(level), tag, msg);
         }
         let mut rec = LogRecord::EMPTY;
         rec.seq = self.seq;
@@ -144,16 +104,109 @@ impl Logger {
         // the single-producer side (only this thread writes logs).
         unsafe { (*self.block).logs.push(rec) };
     }
+
+    /// A step in the bridge's life (a command acted on, the hooks going in
+    /// or out): logged, and left as a breadcrumb.
+    fn milestone(&mut self, tag: &str, msg: &str) {
+        event!("{tag}: {msg}");
+        self.log(LogLevel::Info, tag, msg);
+    }
 }
 
-fn service_loop(ptr: *mut SharedBlock, pid: u32, shutdown: Arc<AtomicBool>) {
-    // SAFETY: `ptr` is the leaked, process-lifetime mapping created in `start`.
-    let block = unsafe { &*ptr };
+/// How long the teardown waits for resource-creation calls still inside a
+/// hook before it gives up on unloading.
+const CREATION_DRAIN: Duration = Duration::from_secs(5);
+/// After the hooks are out and no creation call is inside: the wait for the
+/// calls that are not counted. A command-list hook forwards and returns in
+/// microseconds; this covers a thread descheduled inside one.
+const HOOK_SETTLE: Duration = Duration::from_millis(500);
+/// Between taking the fault recorder out and unloading: a call into it that
+/// was already running on another thread finishes within this.
+const RECORDER_SETTLE: Duration = Duration::from_millis(100);
+
+/// The service thread: runs the loop, and unloads the DLL when the loop
+/// says it can go.
+fn serve(shared: shared::Shared, shutdown: Arc<AtomicBool>) {
+    let (ptr, pid) = (shared.ptr(), shared.pid);
+    // The video mapping, made by the first `stream:start` and kept for the
+    // next ones.
+    let mut video: Option<shared::Mapping> = None;
+    // A panic anywhere in this DLL: on the service thread it ends the
+    // thread (below), in a hook on a sim thread it ends the sim. Either
+    // way the breadcrumbs say what it was.
+    std::panic::set_hook(Box::new(|info| event!("{info}")));
+    let module = crate::module();
+    let crumbs = diag::start("bridge", module);
     let mut logger = Logger {
         block: ptr,
         seq: 0,
-        file: LogFile::open(),
+        file: diag::sibling(module, "bridge", "log")
+            .and_then(|path| LogFile::open(&path, "bridge")),
     };
+    match crumbs {
+        Ok(path) => logger.log(
+            LogLevel::Info,
+            "bridge",
+            &format!("breadcrumbs in {}", path.display()),
+        ),
+        Err(err) => logger.log(LogLevel::Warn, "bridge", &format!("no breadcrumbs: {err}")),
+    }
+    if shared.reused {
+        logger.log(
+            LogLevel::Warn,
+            "bridge",
+            "the shared block was already there (an earlier bridge's, still open in this sim or in the host); cleared and reused",
+        );
+    }
+    let unload = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        service_loop(ptr, pid, shutdown, &mut video, &mut logger)
+    }));
+    match unload {
+        Ok(true) => {
+            logger.milestone("bridge", "unloading the bridge DLL");
+            // Closed here: nothing is dropped when the DLL unloads, and an
+            // open log would stay locked in the sim.
+            drop(logger);
+            diag::stop();
+            std::thread::sleep(RECORDER_SETTLE);
+            // The mappings too, now that nothing of the bridge is left to
+            // touch them: left open, the next bridge in this sim would be
+            // handed these blocks as they stand, not fresh ones.
+            drop(video);
+            drop(shared);
+            // Unloads this DLL and exits the service thread; never returns.
+            crate::self_unload();
+        }
+        Ok(false) => {}
+        // The hooks stay in and only forward from here on; with no
+        // service thread the heartbeat stops, which the manager reads as a
+        // stalled bridge.
+        Err(_) => {
+            infinity_viewports_gpu::stream::stop_stream();
+            logger.log(
+                LogLevel::Error,
+                "bridge",
+                "the service thread panicked (the breadcrumbs say where); the bridge is idle until the sim exits",
+            );
+        }
+    }
+    // Still loaded, so still mapped: the host reads the last status there,
+    // and a hook may yet run.
+    std::mem::forget((shared, video));
+}
+
+/// Serves the host until told to stop. True when the DLL can be unloaded:
+/// a teardown was asked for and nothing in the sim points into it any more.
+fn service_loop(
+    ptr: *mut SharedBlock,
+    pid: u32,
+    shutdown: Arc<AtomicBool>,
+    video: &mut Option<shared::Mapping>,
+    logger: &mut Logger,
+) -> bool {
+    // SAFETY: `ptr` is the mapping created in `start`, which `serve` keeps
+    // until after this returns.
+    let block = unsafe { &*ptr };
 
     // Initial status before publishing the header (no reader yet).
     let mut status = StatusSnapshot::ZERO;
@@ -173,16 +226,15 @@ fn service_loop(ptr: *mut SharedBlock, pid: u32, shutdown: Arc<AtomicBool>) {
     let installed = capturer
         .install(&mut |step| logger.log(LogLevel::Debug, "gpu", &format!("install: {step}")));
     match installed {
-        Ok(desc) => logger.log(LogLevel::Info, "gpu", &desc),
+        Ok(desc) => logger.milestone("gpu", &desc),
         Err(e) => logger.log(LogLevel::Error, "gpu", &format!("hook install failed: {e}")),
     }
     let mut last_inv_len = 0usize;
     // Frame ticks at the last heartbeat, for the starved-stream report.
     let mut last_ticked = 0u64;
-    // Live video stream: the on-demand video mapping, created on first
-    // `stream:start` and cached (process-lifetime) for reuse.
-    let mut video_ptr: Option<usize> = None;
     let mut last_stream_log = 0u64;
+    // The device's removal has been logged.
+    let mut device_gone = false;
     // Set by a Teardown command: after the loop, uninstall the hooks and unload.
     let mut teardown = false;
 
@@ -196,34 +248,38 @@ fn service_loop(ptr: *mut SharedBlock, pid: u32, shutdown: Arc<AtomicBool>) {
         while let Some(cmd) = block.commands.pop() {
             match cmd.code {
                 c if c == CommandCode::Shutdown as u32 => {
-                    logger.log(LogLevel::Info, "bridge", "shutdown command received");
+                    logger.milestone("bridge", "shutdown command received");
                     shutdown.store(true, Ordering::Release);
                 }
                 c if c == CommandCode::Teardown as u32 => {
-                    logger.log(
-                        LogLevel::Info,
-                        "bridge",
-                        "teardown command received; will unhook + unload",
-                    );
+                    logger.milestone("bridge", "teardown command received; will unhook + unload");
                     teardown = true;
                     shutdown.store(true, Ordering::Release);
                 }
                 c if c == CommandCode::DumpCapture as u32 => {
                     let path = cstr(&cmd.arg);
                     if path == "inventory" {
-                        log_inventory(&mut logger, &capturer);
+                        log_inventory(logger, &capturer);
                     } else if path == "stream:start" {
-                        let ptr = *video_ptr
-                            .get_or_insert_with(|| shared::create_video(pid).unwrap_or(0));
-                        if ptr == 0 {
-                            logger.log(
+                        // A failure is not kept: the next start tries again.
+                        if video.is_none() {
+                            *video = shared::create_video(pid);
+                        }
+                        match video.as_ref().map(shared::Mapping::addr) {
+                            None => logger.log(
                                 LogLevel::Error,
                                 "gpu",
                                 "stream: failed to create video mapping",
-                            );
-                        } else {
-                            capturer.start_stream(ptr, 1024, 576);
-                            logger.log(LogLevel::Info, "gpu", "live stream started (nose 1024x576: depth f41 + colour); open the video mapping host-side");
+                            ),
+                            Some(_) if device_gone => logger.log(
+                                LogLevel::Warn,
+                                "gpu",
+                                "stream: not started, the sim's D3D12 device was removed",
+                            ),
+                            Some(ptr) => {
+                                capturer.start_stream(ptr, 1024, 576);
+                                logger.log(LogLevel::Info, "gpu", "live stream started (nose 1024x576: depth f41 + colour); open the video mapping host-side");
+                            }
                         }
                     } else if path == "stream:stop" {
                         capturer.stop_stream();
@@ -310,7 +366,7 @@ fn service_loop(ptr: *mut SharedBlock, pid: u32, shutdown: Arc<AtomicBool>) {
             let inv = capturer.rt_inventory();
             if inv.len() != last_inv_len {
                 last_inv_len = inv.len();
-                log_inventory(&mut logger, &capturer);
+                log_inventory(logger, &capturer);
             }
         }
 
@@ -326,7 +382,7 @@ fn service_loop(ptr: *mut SharedBlock, pid: u32, shutdown: Arc<AtomicBool>) {
 
         // 3. Running = the stream is publishing frames to the video mapping.
         let frames = capturer.stream_published_frames();
-        let streaming = video_ptr.is_some() && capturer.stream_active();
+        let streaming = video.is_some() && capturer.stream_active();
 
         // 4. Publish status + heartbeat.
         heartbeat = heartbeat.wrapping_add(1);
@@ -334,13 +390,35 @@ fn service_loop(ptr: *mut SharedBlock, pid: u32, shutdown: Arc<AtomicBool>) {
             fps = frames.saturating_sub(fps_frames) as f32 / last_fps.elapsed().as_secs_f32();
             fps_frames = frames;
             last_fps = Instant::now();
+            // A removed device takes the sim with it within moments. Said
+            // once, at once: this line is what tells a GPU death from any
+            // other crash.
+            if !device_gone && let Some((reason, name)) = capturer.device_removed() {
+                device_gone = true;
+                capturer.stop_stream();
+                logger.log(
+                    LogLevel::Error,
+                    "gpu",
+                    &format!(
+                        "the sim's D3D12 device was removed: {:#010x} {name}; the stream is stopped and nothing more is recorded into the sim's command lists (stream was {}, {frames} frames published)",
+                        reason as u32,
+                        if streaming { "on" } else { "off" }
+                    ),
+                );
+            }
             // While streaming, report how many frames have reached the mapping so
             // the host side can tell the pipe is live (and the colour source hit).
-            if video_ptr.is_some() && frames != last_stream_log {
+            if video.is_some() && frames != last_stream_log {
+                // Late and dropped stay at zero on a GPU that keeps up with
+                // the sim: see `stream::Lag`.
+                let lag = capturer.stream_lag();
                 logger.log(
                     LogLevel::Info,
                     "gpu",
-                    &format!("stream: {frames} frames published"),
+                    &format!(
+                        "stream: {frames} frames published ({} read late, {} dropped)",
+                        lag.late, lag.dropped
+                    ),
                 );
                 last_stream_log = frames;
             }
@@ -358,7 +436,7 @@ fn service_loop(ptr: *mut SharedBlock, pid: u32, shutdown: Arc<AtomicBool>) {
         std::thread::sleep(Duration::from_millis(16));
     }
 
-    logger.log(LogLevel::Info, "bridge", "service loop exiting");
+    logger.milestone("bridge", "service loop exiting");
     // Stop the stream first so no capture tick touches the video mapping while
     // we restore vtable slots.
     capturer.stop_stream();
@@ -369,21 +447,58 @@ fn service_loop(ptr: *mut SharedBlock, pid: u32, shutdown: Arc<AtomicBool>) {
     st.heartbeat = heartbeat.wrapping_add(1);
     publish_status(ptr, st);
 
-    if teardown {
-        let desc = capturer.uninstall();
-        logger.log(LogLevel::Info, "gpu", &format!("hooks uninstalled: {desc}"));
-        logger.log(
-            LogLevel::Info,
-            "bridge",
-            "draining in-flight hooks, then unloading the bridge DLL",
-        );
-        // Let any sim thread currently inside one of our hooks run to completion
-        // (each hook just records and tail-calls the original — microseconds) well
-        // before the module is freed. Several presents at 60 Hz.
-        std::thread::sleep(Duration::from_millis(250));
-        // Unloads this DLL and exits the service thread; never returns.
-        crate::self_unload();
+    if !teardown {
+        return false;
     }
+    let restored = capturer.uninstall();
+    logger.log(
+        LogLevel::Info,
+        "gpu",
+        &format!("hooks uninstalled: {restored}"),
+    );
+    if !restored.complete() {
+        // A slot that does not hold the sim's function again still leads
+        // here: someone chained a hook over ours, and theirs calls ours.
+        // Unloading would leave it calling into unmapped memory.
+        logger.log(
+            LogLevel::Warn,
+            "bridge",
+            "a vtable slot still leads into the bridge (another hook is chained over ours); staying loaded and idle",
+        );
+        return false;
+    }
+    // A sim thread inside a hook returns through this module. Resource
+    // creation can sit in the driver for a while, so those calls are
+    // counted; the rest only forward and return.
+    let deadline = Instant::now() + CREATION_DRAIN;
+    while capturer.creations_in_flight() != 0 {
+        if Instant::now() >= deadline {
+            logger.log(
+                LogLevel::Warn,
+                "bridge",
+                &format!(
+                    "{} resource creation(s) still inside a hook after {CREATION_DRAIN:?}; staying loaded and idle",
+                    capturer.creations_in_flight()
+                ),
+            );
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(HOOK_SETTLE);
+    // A creation that entered its hook just before the slot was restored.
+    if capturer.creations_in_flight() != 0 {
+        logger.log(
+            LogLevel::Warn,
+            "bridge",
+            "a resource creation entered a hook during the drain; staying loaded and idle",
+        );
+        return false;
+    }
+    // Nothing is inside a hook and none will be entered: the sim's textures
+    // and device the cloud redirect held are the sim's alone again.
+    capturer.release_sim_objects();
+    true
 }
 
 fn state_for(enabled: bool, streaming: bool) -> BridgeState {
@@ -426,21 +541,24 @@ fn log_inventory(logger: &mut Logger, capturer: &Capturer) {
         &format!("RT/DS inventory: {} distinct signatures", inv.len()),
     );
     // Live (actively rendered) targets first, then by area.
-    inv.sort_by_key(|e| core::cmp::Reverse((e.live, e.width as u64 * e.height as u64, e.count)));
+    inv.sort_by_key(|e| {
+        core::cmp::Reverse((e.live(), e.width as u64 * e.height as u64, e.count()))
+    });
     for e in inv.iter().take(56) {
         let kind = if e.flags & 0x2 != 0 { "DS" } else { "RT" };
-        let live = if e.live { " LIVE" } else { "" };
+        let live = if e.live() { " LIVE" } else { "" };
         logger.log(
             LogLevel::Info,
             "gpu",
             &format!(
-                "  {kind}{live} {}x{} fmt={}({}) samp={} x{}",
+                "  {kind}{live} {}x{} fmt={}({}) samp={} made {} in use {}",
                 e.width,
                 e.height,
                 e.format,
                 dxgi_name(e.format),
                 e.samples,
-                e.count
+                e.created,
+                e.sighted
             ),
         );
     }

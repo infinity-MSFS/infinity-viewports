@@ -3,6 +3,7 @@
 
 pub mod capture;
 pub mod cloud;
+pub mod device;
 pub mod hook;
 pub mod stream;
 
@@ -33,12 +34,25 @@ impl Capturer {
     }
 
     /// Restore every hooked vtable slot to the sim's originals and mark the hooks
-    /// uninstalled. Call `stop_stream` first; drain a few frames before
-    /// unloading the module. Reinstallable afterwards via `install`.
-    pub fn uninstall(&mut self) -> String {
-        let desc = hook::uninstall_hooks();
+    /// uninstalled. Call `stop_stream` first. Before unloading the module,
+    /// see [`hook::uninstall_hooks`] for what has to hold. Reinstallable
+    /// afterwards via `install`.
+    pub fn uninstall(&mut self) -> hook::Restored {
+        let restored = hook::uninstall_hooks();
         self.installed = hook::is_installed();
-        desc
+        restored
+    }
+
+    /// Sim threads still inside a resource-creation hook
+    /// ([`hook::creations_in_flight`]).
+    pub fn creations_in_flight(&self) -> usize {
+        hook::creations_in_flight()
+    }
+
+    /// Why the sim's D3D12 device was removed, once it has been: the
+    /// `HRESULT` and its name. See [`device`].
+    pub fn device_removed(&self) -> Option<(i32, &'static str)> {
+        device::removed_reason().map(|reason| (reason, device::reason_name(reason)))
     }
 
     /// Frame ticks so far: nose frames the stream has completed, plus the
@@ -103,6 +117,18 @@ impl Capturer {
     /// Frames the stream has published (diagnostics).
     pub fn stream_published_frames(&self) -> u64 {
         stream::published_frames()
+    }
+
+    /// How the sim's GPU has kept up with the stream ([`stream::Lag`]).
+    pub fn stream_lag(&self) -> stream::Lag {
+        stream::lag()
+    }
+
+    /// Lets go of the references held on the sim's textures and devices
+    /// ([`cloud::release`]). For an unload: only once the hooks are out
+    /// ([`Self::uninstall`]) and no call is inside one.
+    pub fn release_sim_objects(&mut self) {
+        cloud::release();
     }
 
     /// Take the last layer scan's result message, if ready.
