@@ -189,6 +189,29 @@ impl Readback {
         let src = (self.base as *const u8).wrapping_add(y * rows.pitch as usize);
         unsafe { std::ptr::copy_nonoverlapping(src, dst, rows.bytes as usize) };
     }
+
+    /// Copies one channel of row `y` of a copy laid out as `rows` to `dst`,
+    /// packed: of every `pixel` bytes, the `len` at `at` (`channel` is
+    /// those three).
+    ///
+    /// # Safety
+    /// As for `copy_row`, with `at + len` no more than `pixel`, and `dst`
+    /// good for `len` bytes a pixel.
+    pub(crate) unsafe fn copy_row_channel(
+        &self,
+        rows: Rows,
+        y: usize,
+        channel: (usize, usize, usize),
+        dst: *mut u8,
+    ) {
+        let (pixel, at, len) = channel;
+        let src = (self.base as *const u8).wrapping_add(y * rows.pitch as usize);
+        for x in 0..rows.bytes as usize / pixel.max(1) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.add(x * pixel + at), dst.add(x * len), len)
+            };
+        }
+    }
 }
 
 /// A recorded layer awaiting read-back.

@@ -416,8 +416,8 @@ fn service_loop(
                     LogLevel::Info,
                     "gpu",
                     &format!(
-                        "stream: {frames} frames published ({} read late, {} dropped)",
-                        lag.late, lag.dropped
+                        "stream: {frames} frames published ({} with cloud layers, {} read late, {} dropped)",
+                        lag.clouds, lag.late, lag.dropped
                     ),
                 );
                 last_stream_log = frames;

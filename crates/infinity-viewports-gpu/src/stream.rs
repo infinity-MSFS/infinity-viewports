@@ -4,8 +4,9 @@
 //! Continuous viewport streaming for the live FLIR tuner.
 //!
 //! Unlike the one-shot layer scan in [`crate::capture`], this copies a viewport's
-//! layers (depth + a selected colour RT) **every frame** and publishes them to
-//! the host through the [`VideoBlock`] shared mapping. The copies are injected
+//! layers (depth + a selected colour RT, and the sim's cloud opacity and
+//! cloud range when it renders them: [`cloud_layer`]) **every frame** and
+//! publishes them to the host through the [`VideoBlock`] shared mapping. The copies are injected
 //! into the sim's own command lists at the barrier where each resource becomes
 //! shader-readable (same mechanism as the scan), read back a few frames
 //! later once the sim's GPU has executed them, then written into the mapping's
@@ -16,6 +17,7 @@
 //! ([`crate::capture::Readback::filled`]): a frame is published when both of
 //! its copies have landed, which is [`LATENCY`] frames after it was recorded
 //! on a GPU that keeps up and up to [`RING`]` - 1` on one that does not.
+//! (Both, or all four when the frame has the cloud pair.)
 //! One the GPU has still not run by then is dropped, never published as
 //! whatever its buffers held before.
 //!
@@ -24,6 +26,7 @@
 //! device call — holding it across `CreateCommittedResource` once convoyed every
 //! render worker thread and froze presents.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
@@ -56,12 +59,71 @@ const LATENCY: u64 = 3;
 /// Layer indices within a slot.
 const L_DEPTH: usize = 0;
 const L_COLOR: usize = 1;
-const NLAYERS: usize = 2;
+const L_CLOUD: usize = 2;
+const L_CLOUD_RANGE: usize = 3;
+const NLAYERS: usize = 4;
+/// The layers a frame cannot go without: depth and colour. The cloud pair
+/// goes with a frame that has it and is never waited for.
+const REQUIRED: usize = 2;
 /// Roles written into the container (match `crate::capture` roles).
 const ROLE_DEPTH: u32 = 0;
 const ROLE_COLOR: u32 = 2;
+/// The sim's cloud opacity, 0 clear to 1 opaque, as R16_FLOAT.
+const ROLE_CLOUD: u32 = 3;
+/// Linear depth in metres with the cloud's range folded in, R16_FLOAT.
+const ROLE_CLOUD_RANGE: u32 = 4;
+const ROLES: [u32; NLAYERS] = [ROLE_DEPTH, ROLE_COLOR, ROLE_CLOUD, ROLE_CLOUD_RANGE];
 /// The nose depth proxy is the R32_FLOAT linear-depth RT.
 const DEPTH_FMT: u32 = 41;
+/// The cloud texture is R16G16B16A16_FLOAT: rgb the cloud's light, alpha
+/// its opacity.
+const CLOUD_FMT: u32 = 10;
+/// The depth-with-cloud texture is R16_FLOAT, which is also what the cloud
+/// texture's alpha is published as.
+const CLOUD_RANGE_FMT: u32 = 54;
+/// Bytes of a [`CLOUD_FMT`] pixel, and where its alpha is in them.
+const CLOUD_PIXEL_BYTES: usize = 8;
+const CLOUD_ALPHA_AT: usize = 6;
+const CLOUD_ALPHA_BYTES: usize = 2;
+
+thread_local! {
+    /// Where this thread is in a cloud group ([`cloud_layer`]): the command
+    /// list it was on and how many of the group's textures have gone by.
+    static CLOUD_GROUP: Cell<(usize, u8)> = const { Cell::new((0, 0)) };
+}
+
+/// Which cloud layer, if either, a texture of the stream's size that just
+/// became readable on `cmdlist` is.
+///
+/// The sim makes its nose-view cloud textures readable four in a row on one
+/// command list: the cloud (R16G16B16A16_FLOAT, alpha its opacity), a second
+/// R16G16B16A16_FLOAT that is not wanted, the depth with cloud range
+/// (R16_FLOAT), and the scene depth again (R16_FLOAT). Measured 30 Dec 2026
+/// on MSFS 2024 1.9.37 with layer scans under clear, scattered and overcast
+/// skies: the four were contiguous and in that order in every scan, while
+/// their place among the frame's other textures moved from scan to scan
+/// (the sim records its lists on several threads). So the group is known by
+/// its own shape and not by where it comes in the frame: the first of two
+/// R16G16B16A16_FLOAT, and the R16_FLOAT straight after them. Another
+/// R16_FLOAT pair of this size (not depth) follows two R8 textures and is
+/// left alone by that.
+///
+/// Every texture of the stream's size has to be passed through here, taken
+/// or not: anything else between the group's textures ends it.
+fn cloud_layer(cmdlist: usize, fmt: u32) -> Option<usize> {
+    CLOUD_GROUP.with(|group| {
+        let (list, seen) = group.get();
+        let seen = if list == cmdlist { seen } else { 0 };
+        let (seen, layer) = match (seen, fmt) {
+            (1, CLOUD_FMT) => (2, None),
+            (_, CLOUD_FMT) => (1, Some(L_CLOUD)),
+            (2, CLOUD_RANGE_FMT) => (3, Some(L_CLOUD_RANGE)),
+            _ => (0, None),
+        };
+        group.set((cmdlist, seen));
+        layer
+    })
+}
 
 /// Metadata of one recorded layer, pending read-back.
 #[derive(Clone, Copy)]
@@ -84,9 +146,9 @@ impl RecMeta {
     }
 }
 
-/// One frame's recorded layers, depth then colour, each with the buffer its
-/// copy fills.
-type Recorded = [(Readback, RecMeta); NLAYERS];
+/// One frame's recorded layers, depth then colour then the cloud pair when
+/// the frame has both of it, each with the buffer its copy fills.
+type Recorded = Vec<(Readback, RecMeta)>;
 
 struct StreamState {
     on: bool,
@@ -114,6 +176,8 @@ struct StreamState {
     color_seen: u32,
     /// Frames published to the mapping (diagnostics).
     published: u64,
+    /// Of those, the ones that went with the cloud pair.
+    cloud_frames: u64,
     /// The newest frame published: an older one is never published after.
     newest: Option<u64>,
     /// Times a frame's turn came and the GPU had not run its copies.
@@ -139,6 +203,7 @@ impl StreamState {
             cur: 0,
             color_seen: 0,
             published: 0,
+            cloud_frames: 0,
             newest: None,
             late: 0,
             dropped: 0,
@@ -155,7 +220,13 @@ impl StreamState {
             let idx = slot * NLAYERS + li;
             Some((self.bufs.get(idx)?.clone()?, (*self.rec.get(idx)?)?))
         };
-        Some([layer(L_DEPTH)?, layer(L_COLOR)?])
+        let mut layers = vec![layer(L_DEPTH)?, layer(L_COLOR)?];
+        // The cloud pair is one measurement: half of it says nothing.
+        if let (Some(cloud), Some(range)) = (layer(L_CLOUD), layer(L_CLOUD_RANGE)) {
+            layers.push(cloud);
+            layers.push(range);
+        }
+        Some(layers)
     }
 }
 
@@ -211,7 +282,7 @@ pub fn start_stream(video_ptr: usize, width: u32, height: u32) {
             vb.header.height.store(height, Ordering::Relaxed);
             vb.header
                 .layer_count
-                .store(NLAYERS as u32, Ordering::Relaxed);
+                .store(REQUIRED as u32, Ordering::Relaxed);
             vb.header.seq.store(0, Ordering::Release);
         }
     }
@@ -227,8 +298,9 @@ pub fn stop_stream() {
     if let Ok(mut st) = STREAM.lock() {
         if st.on {
             event!(
-                "stream off after {} frames ({} read late, {} dropped)",
+                "stream off after {} frames ({} with cloud layers, {} read late, {} dropped)",
                 st.published,
+                st.cloud_frames,
                 st.late,
                 st.dropped
             );
@@ -334,6 +406,10 @@ pub struct Lag {
     /// Frames the GPU had still not run when their buffers were needed
     /// again: never published.
     pub dropped: u64,
+    /// Published frames that carried the cloud pair. None of them on a sim
+    /// whose cloud textures were not recognised ([`cloud_layer`]): the host
+    /// then has only the colour to find clouds in.
+    pub clouds: u64,
 }
 
 /// [`Lag`] since the stream started.
@@ -343,6 +419,7 @@ pub fn lag() -> Lag {
         .map(|s| Lag {
             late: s.late,
             dropped: s.dropped,
+            clouds: s.cloud_frames,
         })
         .unwrap_or_default()
 }
@@ -368,6 +445,8 @@ pub unsafe fn record_stream_layer(
         if !st.on || w != st.w || h != st.h {
             return;
         }
+        // Stepped for every texture of this size, wanted or not.
+        let cloud = cloud_layer(cmdlist as usize, fmt);
         let li = if fmt == DEPTH_FMT {
             L_DEPTH
         } else if fmt == st.color_fmt {
@@ -382,6 +461,8 @@ pub unsafe fn record_stream_layer(
                 return;
             }
             L_COLOR
+        } else if let Some(li) = cloud {
+            li
         } else {
             return;
         };
@@ -396,11 +477,7 @@ pub unsafe fn record_stream_layer(
 
     // Phase 2 — ensure a buffer, then record the copy lock-free.
     let idx = slot * NLAYERS + li;
-    let role = if li == L_DEPTH {
-        ROLE_DEPTH
-    } else {
-        ROLE_COLOR
-    };
+    let role = ROLES[li];
     let result = unsafe {
         record_into(
             cmdlist,
@@ -439,7 +516,9 @@ pub unsafe fn record_stream_layer(
     }
 }
 
-/// Whether `slot` holds every layer: a finished nose frame. This is the
+/// Whether `slot` holds depth and colour: a finished nose frame. (The
+/// cloud pair is made readable before the cloud merge the colour is copied
+/// after, so a frame that has it has it by then.) This is the
 /// stream's frame boundary, in place of the `Present` hook that used to mark
 /// it (`crate::hook`'s header): the copy that fills a slot ticks, the tick
 /// rotates the ring, and the next frame's layers land in a fresh slot.
@@ -451,7 +530,7 @@ pub unsafe fn record_stream_layer(
 /// `color_occ` counts occurrences since the last filled slot, not since the
 /// last present, so only occurrence 0 is exact off the cloud-merge path.
 fn slot_complete(st: &StreamState, slot: usize) -> bool {
-    (0..NLAYERS).all(|li| {
+    (0..REQUIRED).all(|li| {
         st.rec
             .get(slot * NLAYERS + li)
             .is_some_and(|rec| rec.is_some())
@@ -691,7 +770,7 @@ pub unsafe fn stream_tick(frame: u64) {
         (st.run, st.video, waiting)
     };
 
-    // The newest of them whose copies have both landed.
+    // The newest of them whose copies have all landed.
     let ready = waiting.iter().position(|(_, layers)| {
         layers
             .iter()
@@ -716,9 +795,17 @@ pub unsafe fn stream_tick(frame: u64) {
     }
     st.late += late;
     st.dropped += u64::from(dropped);
-    if let Some((rf, _)) = published {
+    if let Some((rf, layers)) = published {
         st.published += 1;
         st.newest = Some(rf);
+        if layers.len() > REQUIRED {
+            st.cloud_frames += 1;
+            if st.cloud_frames == 1 {
+                event!(
+                    "stream: cloud layers found (opacity and range go with each frame that has them)"
+                );
+            }
+        }
     }
 }
 
@@ -736,12 +823,32 @@ unsafe fn write_frame(video: usize, layers: &[(Readback, RecMeta)]) {
             let offset = i * VIDEO_LAYER_BYTES;
             let dst = core::ptr::addr_of_mut!((*base).slots[wslot]) as *mut u8;
             let (h, rowb) = (meta.h as usize, meta.row_bytes as usize);
+            // The cloud texture goes out as its opacity alone: a quarter of
+            // the bytes, and the cloud's light is no use to a thermal picture.
+            let opacity = meta.role == ROLE_CLOUD
+                && meta.fmt == CLOUD_FMT
+                && rowb == meta.w as usize * CLOUD_PIXEL_BYTES;
+            let (format, rowb) = if opacity {
+                (CLOUD_RANGE_FMT, meta.w as usize * CLOUD_ALPHA_BYTES)
+            } else {
+                (meta.fmt, rowb)
+            };
             for y in 0..h {
-                buf.copy_row(meta.rows(), y, dst.add(offset + y * rowb));
+                let row = dst.add(offset + y * rowb);
+                if opacity {
+                    buf.copy_row_channel(
+                        meta.rows(),
+                        y,
+                        (CLOUD_PIXEL_BYTES, CLOUD_ALPHA_AT, CLOUD_ALPHA_BYTES),
+                        row,
+                    );
+                } else {
+                    buf.copy_row(meta.rows(), y, row);
+                }
             }
             let desc = VideoLayerDesc {
                 role: meta.role,
-                format: meta.fmt,
+                format,
                 width: meta.w,
                 height: meta.h,
                 byte_len: (rowb * h) as u32,
@@ -764,5 +871,64 @@ unsafe fn write_frame(video: usize, layers: &[(Readback, RecMeta)]) {
             .layer_count
             .store(layers.len() as u32, Ordering::Relaxed);
         (*base).header.seq.store(seq + 1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R8: u32 = 61;
+
+    /// The layers taken from one thread's run of `(command list, format)`.
+    fn taken(run: &[(usize, u32)]) -> Vec<Option<usize>> {
+        CLOUD_GROUP.with(|g| g.set((0, 0)));
+        run.iter()
+            .map(|&(list, fmt)| cloud_layer(list, fmt))
+            .collect()
+    }
+
+    /// The group as the sim makes it readable, and twice over as it does
+    /// under cloud: the first cloud texture and the depth after the pair.
+    #[test]
+    fn the_cloud_group_gives_its_first_and_third_textures() {
+        let group = [
+            (7, CLOUD_FMT),
+            (7, CLOUD_FMT),
+            (7, CLOUD_RANGE_FMT),
+            (7, CLOUD_RANGE_FMT),
+        ];
+        let want = [Some(L_CLOUD), None, Some(L_CLOUD_RANGE), None];
+        assert_eq!(taken(&group), want);
+        let twice: Vec<_> = group.iter().chain(&group).copied().collect();
+        assert_eq!(taken(&twice), [want, want].concat());
+    }
+
+    /// The other R16_FLOAT pair of the stream's size follows two R8
+    /// textures, not the cloud pair, and is not depth.
+    #[test]
+    fn an_r16_float_that_does_not_follow_the_cloud_pair_is_left() {
+        let run = [(7, R8), (7, R8), (7, CLOUD_RANGE_FMT), (7, CLOUD_RANGE_FMT)];
+        assert_eq!(taken(&run), [None; 4]);
+        // One cloud texture is not the pair.
+        assert_eq!(
+            taken(&[(7, CLOUD_FMT), (7, CLOUD_RANGE_FMT)]),
+            [Some(L_CLOUD), None]
+        );
+    }
+
+    /// Anything between the group's textures, or another command list,
+    /// ends it.
+    #[test]
+    fn a_broken_group_gives_no_range() {
+        let other = [
+            (7, CLOUD_FMT),
+            (7, CLOUD_FMT),
+            (7, R8),
+            (7, CLOUD_RANGE_FMT),
+        ];
+        assert_eq!(taken(&other), [Some(L_CLOUD), None, None, None]);
+        let list = [(7, CLOUD_FMT), (7, CLOUD_FMT), (8, CLOUD_RANGE_FMT)];
+        assert_eq!(taken(&list), [Some(L_CLOUD), None, None]);
     }
 }
