@@ -52,18 +52,26 @@ use crate::capture::{Readback, Rows, barrier};
 /// into again. More than [`LATENCY`] + 1, so the slot being recorded is
 /// never one being read, and by as many frames as a late GPU is waited for.
 const RING: usize = 6;
-/// Frame ticks after recording before a frame is looked at: on a GPU that
-/// keeps up its copies have run by then. Kept even though the copies are
-/// checked: a copy is not known to land in one piece.
-const LATENCY: u64 = 3;
+/// Frame ticks after recording before a frame is looked at. Two is the
+/// soonest its copies can have run: the tick that ends a frame comes while
+/// its lists are still being recorded, so the first chance is the tick that
+/// ends the next. A frame whose copies have not landed by then
+/// ([`crate::capture::Readback::filled`]) is waited for as before and
+/// counted late. It was 3, waited out whether the copies had landed or
+/// not, and every tick of it is a frame the picture is behind the sim: the
+/// stream was measured 105 ms behind a camera change at 38 fps (31 Dec
+/// 2026).
+const LATENCY: u64 = 2;
 /// Layer indices within a slot.
 const L_DEPTH: usize = 0;
 const L_COLOR: usize = 1;
 const L_CLOUD: usize = 2;
-const L_CLOUD_RANGE: usize = 3;
-const NLAYERS: usize = 4;
-/// The layers a frame cannot go without: depth and colour. The cloud pair
-/// goes with a frame that has it and is never waited for.
+const L_CLOUD_NEAR: usize = 3;
+const L_CLOUD_RANGE: usize = 4;
+const L_CLOUD_NEAR_RANGE: usize = 5;
+const NLAYERS: usize = 6;
+/// The layers a frame cannot go without: depth and colour. The cloud
+/// textures go with a frame that has them and are never waited for.
 const REQUIRED: usize = 2;
 /// Roles written into the container (match `crate::capture` roles).
 const ROLE_DEPTH: u32 = 0;
@@ -72,7 +80,16 @@ const ROLE_COLOR: u32 = 2;
 const ROLE_CLOUD: u32 = 3;
 /// Linear depth in metres with the cloud's range folded in, R16_FLOAT.
 const ROLE_CLOUD_RANGE: u32 = 4;
-const ROLES: [u32; NLAYERS] = [ROLE_DEPTH, ROLE_COLOR, ROLE_CLOUD, ROLE_CLOUD_RANGE];
+/// By layer index. The far and the near cloud are recorded apart and
+/// published as one opacity and one range ([`merge_cloud_row`]).
+const ROLES: [u32; NLAYERS] = [
+    ROLE_DEPTH,
+    ROLE_COLOR,
+    ROLE_CLOUD,
+    ROLE_CLOUD,
+    ROLE_CLOUD_RANGE,
+    ROLE_CLOUD_RANGE,
+];
 /// The nose depth proxy is the R32_FLOAT linear-depth RT.
 const DEPTH_FMT: u32 = 41;
 /// The cloud texture is R16G16B16A16_FLOAT: rgb the cloud's light, alpha
@@ -92,37 +109,80 @@ thread_local! {
     static CLOUD_GROUP: Cell<(usize, u8)> = const { Cell::new((0, 0)) };
 }
 
-/// Which cloud layer, if either, a texture of the stream's size that just
+/// Which cloud layer, if any, a texture of the stream's size that just
 /// became readable on `cmdlist` is.
 ///
 /// The sim makes its nose-view cloud textures readable four in a row on one
-/// command list: the cloud (R16G16B16A16_FLOAT, alpha its opacity), a second
-/// R16G16B16A16_FLOAT that is not wanted, the depth with cloud range
-/// (R16_FLOAT), and the scene depth again (R16_FLOAT). Measured 30 Dec 2026
-/// on MSFS 2024 1.9.37 with layer scans under clear, scattered and overcast
-/// skies: the four were contiguous and in that order in every scan, while
-/// their place among the frame's other textures moved from scan to scan
-/// (the sim records its lists on several threads). So the group is known by
-/// its own shape and not by where it comes in the frame: the first of two
-/// R16G16B16A16_FLOAT, and the R16_FLOAT straight after them. Another
+/// command list: the far cloud and the near cloud (both R16G16B16A16_FLOAT,
+/// alpha the opacity), then for each, in the same order, the scene's depth
+/// in metres with that cloud's range folded in (R16_FLOAT). Measured 30 Dec
+/// 2026 on MSFS 2024 1.9.37 with layer scans under clear, scattered and
+/// overcast skies: the four were contiguous and in that order in every
+/// scan, while their place among the frame's other textures moved from scan
+/// to scan (the sim records its lists on several threads). So the group is
+/// known by its own shape and not by where it comes in the frame: two
+/// R16G16B16A16_FLOAT and the two R16_FLOAT straight after them. Another
 /// R16_FLOAT pair of this size (not depth) follows two R8 textures and is
 /// left alone by that.
 ///
+/// The near cloud is the one the aircraft is about to enter. With every
+/// cloud kilometres off (the scans of 30 Dec, parked and at 15,000 ft) it
+/// is empty and its range is the scene's depth, which is how it was first
+/// taken for a spare. Flying among cumulus on 31 Dec it held a cloud the
+/// far texture had none of, and a stream of the far one alone lost each
+/// cloud as the aircraft closed on it.
+///
 /// Every texture of the stream's size has to be passed through here, taken
-/// or not: anything else between the group's textures ends it.
+/// or not: anything else between the group's textures ends it. That is the
+/// textures the sim makes readable and no others: our own copies' barriers
+/// come through the same hook ([`crate::capture::own_barrier`]).
 fn cloud_layer(cmdlist: usize, fmt: u32) -> Option<usize> {
     CLOUD_GROUP.with(|group| {
         let (list, seen) = group.get();
         let seen = if list == cmdlist { seen } else { 0 };
         let (seen, layer) = match (seen, fmt) {
-            (1, CLOUD_FMT) => (2, None),
+            (1, CLOUD_FMT) => (2, Some(L_CLOUD_NEAR)),
             (_, CLOUD_FMT) => (1, Some(L_CLOUD)),
             (2, CLOUD_RANGE_FMT) => (3, Some(L_CLOUD_RANGE)),
+            (3, CLOUD_RANGE_FMT) => (0, Some(L_CLOUD_NEAR_RANGE)),
             _ => (0, None),
         };
         group.set((cmdlist, seen));
         layer
     })
+}
+
+/// A half float's bits as an opacity to compare: the bits of a positive
+/// number order as the number does, and what is not one (negative, not a
+/// number, infinite) is no cloud.
+fn opacity_bits(bits: u16) -> u16 {
+    if bits < 0x7C00 { bits } else { 0 }
+}
+
+/// One row of the published cloud pair from the far and the near cloud's
+/// (each its opacity row, then its range row): every pixel is the more
+/// opaque of the two, with that one's range. All six are R16_FLOAT rows of
+/// the same width.
+///
+/// The more opaque and not one over the other: the pair is one opacity and
+/// one range a pixel, and where a thin near cloud lies over a thick far
+/// one it is the thick one a thermal picture shows.
+fn merge_cloud_row(
+    far: (&[u8], &[u8]),
+    near: (&[u8], &[u8]),
+    opacity: &mut [u8],
+    range: &mut [u8],
+) {
+    let fars = far.0.chunks_exact(2).zip(far.1.chunks_exact(2));
+    let nears = near.0.chunks_exact(2).zip(near.1.chunks_exact(2));
+    let outs = opacity.chunks_exact_mut(2).zip(range.chunks_exact_mut(2));
+    for (((fa, fr), (na, nr)), (oa, or)) in fars.zip(nears).zip(outs) {
+        let f = opacity_bits(u16::from_le_bytes([fa[0], fa[1]]));
+        let n = opacity_bits(u16::from_le_bytes([na[0], na[1]]));
+        let (a, r) = if n > f { (n, nr) } else { (f, fr) };
+        oa.copy_from_slice(&a.to_le_bytes());
+        or.copy_from_slice(r);
+    }
 }
 
 /// Metadata of one recorded layer, pending read-back.
@@ -146,9 +206,37 @@ impl RecMeta {
     }
 }
 
-/// One frame's recorded layers, depth then colour then the cloud pair when
-/// the frame has both of it, each with the buffer its copy fills.
-type Recorded = Vec<(Readback, RecMeta)>;
+/// A recorded layer with the buffer its copy fills.
+type Layer = (Readback, RecMeta);
+
+/// One cloud texture and the depth with its range.
+struct Cloud {
+    opacity: Layer,
+    range: Layer,
+}
+
+/// One frame's recorded layers.
+struct Recorded {
+    depth: Layer,
+    colour: Layer,
+    /// The far cloud, and the near one when the sim made it readable too.
+    /// `None` when the frame has no far cloud whole, or lacks a near one
+    /// that earlier frames had: half of the clouds is not published.
+    clouds: Option<(Cloud, Option<Cloud>)>,
+}
+
+impl Recorded {
+    /// Every layer of the frame.
+    fn layers(&self) -> impl Iterator<Item = &Layer> {
+        let clouds = self.clouds.iter().flat_map(|(far, near)| {
+            [far]
+                .into_iter()
+                .chain(near)
+                .flat_map(|c| [&c.opacity, &c.range])
+        });
+        [&self.depth, &self.colour].into_iter().chain(clouds)
+    }
+}
 
 struct StreamState {
     on: bool,
@@ -178,6 +266,9 @@ struct StreamState {
     published: u64,
     /// Of those, the ones that went with the cloud pair.
     cloud_frames: u64,
+    /// A frame of this stream had the near cloud: one without it since is
+    /// a frame that lost it, and goes without clouds ([`Recorded`]).
+    near_cloud: bool,
     /// The newest frame published: an older one is never published after.
     newest: Option<u64>,
     /// Times a frame's turn came and the GPU had not run its copies.
@@ -204,6 +295,7 @@ impl StreamState {
             color_seen: 0,
             published: 0,
             cloud_frames: 0,
+            near_cloud: false,
             newest: None,
             late: 0,
             dropped: 0,
@@ -220,13 +312,23 @@ impl StreamState {
             let idx = slot * NLAYERS + li;
             Some((self.bufs.get(idx)?.clone()?, (*self.rec.get(idx)?)?))
         };
-        let mut layers = vec![layer(L_DEPTH)?, layer(L_COLOR)?];
-        // The cloud pair is one measurement: half of it says nothing.
-        if let (Some(cloud), Some(range)) = (layer(L_CLOUD), layer(L_CLOUD_RANGE)) {
-            layers.push(cloud);
-            layers.push(range);
-        }
-        Some(layers)
+        // A cloud is one measurement: its opacity without its range says
+        // nothing.
+        let cloud = |opacity: usize, range: usize| {
+            Some(Cloud {
+                opacity: layer(opacity)?,
+                range: layer(range)?,
+            })
+        };
+        let near = cloud(L_CLOUD_NEAR, L_CLOUD_NEAR_RANGE);
+        let clouds = cloud(L_CLOUD, L_CLOUD_RANGE)
+            .filter(|_| near.is_some() || !self.near_cloud)
+            .map(|far| (far, near));
+        Some(Recorded {
+            depth: layer(L_DEPTH)?,
+            colour: layer(L_COLOR)?,
+            clouds,
+        })
     }
 }
 
@@ -435,6 +537,11 @@ pub unsafe fn record_stream_layer(
     desc: &D3D12_RESOURCE_DESC,
     state_after_raw: u32,
 ) {
+    // A copy of ours putting its texture back, not the sim making one
+    // readable: it is no layer, and no step of the cloud group either.
+    if crate::capture::own_barrier() {
+        return;
+    }
     let fmt = desc.Format.0 as u32;
     let (w, h) = (desc.Width as u32, desc.Height);
 
@@ -771,9 +878,9 @@ pub unsafe fn stream_tick(frame: u64) {
     };
 
     // The newest of them whose copies have all landed.
-    let ready = waiting.iter().position(|(_, layers)| {
-        layers
-            .iter()
+    let ready = waiting.iter().position(|(_, recorded)| {
+        recorded
+            .layers()
             // SAFETY: each buffer holds the copy its metadata describes.
             .all(|(buf, meta)| unsafe { buf.filled(meta.rows()) })
     });
@@ -783,9 +890,9 @@ pub unsafe fn stream_tick(frame: u64) {
     let dropped = ready.is_none() && waiting.last().is_some_and(|(rf, _)| Some(*rf) == oldest);
     let late = ready.unwrap_or(waiting.len()) as u64;
     let published = ready.map(|at| waiting.swap_remove(at));
-    if let Some((_, layers)) = &published {
-        unsafe { write_frame(video, layers) };
-    }
+    let clouds_out = published
+        .as_ref()
+        .is_some_and(|(_, recorded)| unsafe { write_frame(video, recorded) });
     if published.is_none() && late == 0 {
         return;
     }
@@ -795,10 +902,14 @@ pub unsafe fn stream_tick(frame: u64) {
     }
     st.late += late;
     st.dropped += u64::from(dropped);
-    if let Some((rf, layers)) = published {
+    if let Some((rf, recorded)) = published {
         st.published += 1;
         st.newest = Some(rf);
-        if layers.len() > REQUIRED {
+        if matches!(recorded.clouds, Some((_, Some(_)))) && !st.near_cloud {
+            st.near_cloud = true;
+            event!("stream: the near cloud is streamed with the far one");
+        }
+        if clouds_out {
             st.cloud_frames += 1;
             if st.cloud_frames == 1 {
                 event!(
@@ -809,58 +920,106 @@ pub unsafe fn stream_tick(frame: u64) {
     }
 }
 
+/// Whether `cloud` is laid out as the sim's cloud textures are: an
+/// R16G16B16A16_FLOAT picture and an R16_FLOAT one, both `w` by `h` with
+/// nothing in a row but its pixels.
+fn cloud_shaped(cloud: &Cloud, w: u32, h: u32) -> bool {
+    let (opacity, range) = (&cloud.opacity.1, &cloud.range.1);
+    let sized = |m: &RecMeta, fmt: u32, pixel: usize| {
+        m.w == w && m.h == h && m.fmt == fmt && m.row_bytes as usize == w as usize * pixel
+    };
+    sized(opacity, CLOUD_FMT, CLOUD_PIXEL_BYTES) && sized(range, CLOUD_RANGE_FMT, CLOUD_ALPHA_BYTES)
+}
+
 /// Strip the read-back row padding of each recorded layer and write one frame
-/// into the next slot of the `VideoBlock`, then release it via `seq`.
-unsafe fn write_frame(video: usize, layers: &[(Readback, RecMeta)]) {
+/// into the next slot of the `VideoBlock`, then release it via `seq`: depth,
+/// colour, and the cloud pair when the frame has clouds of the shape the
+/// pair is made from. True when the pair went out with it.
+///
+/// The cloud textures go out as an opacity and a range, R16_FLOAT both: a
+/// quarter of a cloud texture's bytes, the cloud's light being no use to a
+/// thermal picture, and the near cloud folded into the far one
+/// ([`merge_cloud_row`]).
+unsafe fn write_frame(video: usize, frame: &Recorded) -> bool {
     if video == 0 {
-        return;
+        return false;
     }
+    let clouds = frame.clouds.as_ref().filter(|(far, near)| {
+        let (w, h) = (far.opacity.1.w, far.opacity.1.h);
+        cloud_shaped(far, w, h) && near.as_ref().is_none_or(|near| cloud_shaped(near, w, h))
+    });
     unsafe {
         let base = video as *mut VideoBlock;
         let seq = (*base).header.seq.load(Ordering::Relaxed);
         let wslot = (seq % VIDEO_SLOTS as u64) as usize;
-        for (i, (buf, meta)) in layers.iter().enumerate() {
-            let offset = i * VIDEO_LAYER_BYTES;
-            let dst = core::ptr::addr_of_mut!((*base).slots[wslot]) as *mut u8;
-            let (h, rowb) = (meta.h as usize, meta.row_bytes as usize);
-            // The cloud texture goes out as its opacity alone: a quarter of
-            // the bytes, and the cloud's light is no use to a thermal picture.
-            let opacity = meta.role == ROLE_CLOUD
-                && meta.fmt == CLOUD_FMT
-                && rowb == meta.w as usize * CLOUD_PIXEL_BYTES;
-            let (format, rowb) = if opacity {
-                (CLOUD_RANGE_FMT, meta.w as usize * CLOUD_ALPHA_BYTES)
-            } else {
-                (meta.fmt, rowb)
-            };
-            for y in 0..h {
-                let row = dst.add(offset + y * rowb);
-                if opacity {
-                    buf.copy_row_channel(
-                        meta.rows(),
-                        y,
-                        (CLOUD_PIXEL_BYTES, CLOUD_ALPHA_AT, CLOUD_ALPHA_BYTES),
-                        row,
-                    );
-                } else {
-                    buf.copy_row(meta.rows(), y, row);
-                }
-            }
+        let dst = core::ptr::addr_of_mut!((*base).slots[wslot]) as *mut u8;
+        let describe = |i: usize, role: u32, format: u32, (w, h): (u32, u32), rowb: usize| {
             let desc = VideoLayerDesc {
-                role: meta.role,
+                role,
                 format,
-                width: meta.w,
-                height: meta.h,
-                byte_len: (rowb * h) as u32,
-                offset: offset as u32,
+                width: w,
+                height: h,
+                byte_len: (rowb * h as usize) as u32,
+                offset: (i * VIDEO_LAYER_BYTES) as u32,
             };
+            // `i` is below `VIDEO_MAX_LAYERS` at every call.
             core::ptr::write(
                 core::ptr::addr_of_mut!((*base).header.descs[wslot][i]),
                 desc,
             );
+        };
+        for (i, (buf, meta)) in [&frame.depth, &frame.colour].into_iter().enumerate() {
+            let rowb = meta.row_bytes as usize;
+            for y in 0..meta.h as usize {
+                buf.copy_row(meta.rows(), y, dst.add(i * VIDEO_LAYER_BYTES + y * rowb));
+            }
+            describe(i, meta.role, meta.fmt, (meta.w, meta.h), rowb);
+        }
+        let mut count = REQUIRED;
+        if let Some((far, near)) = clouds {
+            const ALPHA: (usize, usize, usize) =
+                (CLOUD_PIXEL_BYTES, CLOUD_ALPHA_AT, CLOUD_ALPHA_BYTES);
+            let size = (far.opacity.1.w, far.opacity.1.h);
+            let rowb = size.0 as usize * CLOUD_ALPHA_BYTES;
+            let (opacity_at, range_at) =
+                (count * VIDEO_LAYER_BYTES, (count + 1) * VIDEO_LAYER_BYTES);
+            // One row of each cloud's opacity and range, far then near.
+            let mut rows = vec![0u8; 4 * rowb];
+            for y in 0..size.1 as usize {
+                let (opacity, range) =
+                    (dst.add(opacity_at + y * rowb), dst.add(range_at + y * rowb));
+                let Some(near) = near else {
+                    far.opacity
+                        .0
+                        .copy_row_channel(far.opacity.1.rows(), y, ALPHA, opacity);
+                    far.range.0.copy_row(far.range.1.rows(), y, range);
+                    continue;
+                };
+                // Copied out of the read-back buffers first: those are not
+                // memory to borrow.
+                let row = rows.as_mut_ptr();
+                for (at, cloud) in [far, near].into_iter().enumerate() {
+                    let (o, r) = (&cloud.opacity, &cloud.range);
+                    o.0.copy_row_channel(o.1.rows(), y, ALPHA, row.add(2 * at * rowb));
+                    r.0.copy_row(r.1.rows(), y, row.add((2 * at + 1) * rowb));
+                }
+                let (far_rows, near_rows) = rows.split_at(2 * rowb);
+                merge_cloud_row(
+                    far_rows.split_at(rowb),
+                    near_rows.split_at(rowb),
+                    // SAFETY: a row of each published layer, inside the
+                    // slot: `rowb` is no more than the far cloud's own
+                    // rows, which `record_into` held to a layer's bytes.
+                    core::slice::from_raw_parts_mut(opacity, rowb),
+                    core::slice::from_raw_parts_mut(range, rowb),
+                );
+            }
+            describe(count, ROLE_CLOUD, CLOUD_RANGE_FMT, size, rowb);
+            describe(count + 1, ROLE_CLOUD_RANGE, CLOUD_RANGE_FMT, size, rowb);
+            count += 2;
         }
         // Zero any unused descriptor slots for this frame.
-        for i in layers.len()..infinity_viewports_protocol::VIDEO_MAX_LAYERS {
+        for i in count..infinity_viewports_protocol::VIDEO_MAX_LAYERS {
             core::ptr::write(
                 core::ptr::addr_of_mut!((*base).header.descs[wslot][i]),
                 VideoLayerDesc::ZERO,
@@ -869,9 +1028,10 @@ unsafe fn write_frame(video: usize, layers: &[(Readback, RecMeta)]) {
         (*base)
             .header
             .layer_count
-            .store(layers.len() as u32, Ordering::Relaxed);
+            .store(count as u32, Ordering::Relaxed);
         (*base).header.seq.store(seq + 1, Ordering::Release);
     }
+    clouds.is_some()
 }
 
 #[cfg(test)]
@@ -889,23 +1049,30 @@ mod tests {
     }
 
     /// The group as the sim makes it readable, and twice over as it does
-    /// under cloud: the first cloud texture and the depth after the pair.
+    /// under cloud: the far cloud, the near cloud, and their ranges in the
+    /// same order.
     #[test]
-    fn the_cloud_group_gives_its_first_and_third_textures() {
+    fn the_cloud_group_gives_both_clouds_and_both_ranges() {
         let group = [
             (7, CLOUD_FMT),
             (7, CLOUD_FMT),
             (7, CLOUD_RANGE_FMT),
             (7, CLOUD_RANGE_FMT),
         ];
-        let want = [Some(L_CLOUD), None, Some(L_CLOUD_RANGE), None];
+        let want = [
+            Some(L_CLOUD),
+            Some(L_CLOUD_NEAR),
+            Some(L_CLOUD_RANGE),
+            Some(L_CLOUD_NEAR_RANGE),
+        ];
         assert_eq!(taken(&group), want);
         let twice: Vec<_> = group.iter().chain(&group).copied().collect();
         assert_eq!(taken(&twice), [want, want].concat());
     }
 
     /// The other R16_FLOAT pair of the stream's size follows two R8
-    /// textures, not the cloud pair, and is not depth.
+    /// textures, not the cloud pair, and is not depth. Nor is a third
+    /// R16_FLOAT after the group one of its ranges.
     #[test]
     fn an_r16_float_that_does_not_follow_the_cloud_pair_is_left() {
         let run = [(7, R8), (7, R8), (7, CLOUD_RANGE_FMT), (7, CLOUD_RANGE_FMT)];
@@ -915,6 +1082,14 @@ mod tests {
             taken(&[(7, CLOUD_FMT), (7, CLOUD_RANGE_FMT)]),
             [Some(L_CLOUD), None]
         );
+        let after = [
+            (7, CLOUD_FMT),
+            (7, CLOUD_FMT),
+            (7, CLOUD_RANGE_FMT),
+            (7, CLOUD_RANGE_FMT),
+            (7, CLOUD_RANGE_FMT),
+        ];
+        assert_eq!(taken(&after)[4], None);
     }
 
     /// Anything between the group's textures, or another command list,
@@ -927,8 +1102,62 @@ mod tests {
             (7, R8),
             (7, CLOUD_RANGE_FMT),
         ];
-        assert_eq!(taken(&other), [Some(L_CLOUD), None, None, None]);
+        assert_eq!(
+            taken(&other),
+            [Some(L_CLOUD), Some(L_CLOUD_NEAR), None, None]
+        );
         let list = [(7, CLOUD_FMT), (7, CLOUD_FMT), (8, CLOUD_RANGE_FMT)];
-        assert_eq!(taken(&list), [Some(L_CLOUD), None, None]);
+        assert_eq!(taken(&list), [Some(L_CLOUD), Some(L_CLOUD_NEAR), None]);
+    }
+
+    /// R16_FLOAT rows from numbers: the half floats used are exact.
+    fn halves(values: &[f32]) -> Vec<u8> {
+        let bits = |v: f32| match v {
+            0.0 => 0x0000u16,
+            0.25 => 0x3400,
+            0.5 => 0x3800,
+            1.0 => 0x3C00,
+            100.0 => 0x5640,
+            2000.0 => 0x67D0,
+            -1.0 => 0xBC00,
+            v if v.is_nan() => 0x7E00,
+            v => panic!("no half float written down for {v}"),
+        };
+        values.iter().flat_map(|v| bits(*v).to_le_bytes()).collect()
+    }
+
+    /// Each pixel of the published pair is the more opaque cloud's, range
+    /// and all: a near cloud the far texture has nothing of comes through
+    /// whole, and a thin near one does not hide a thick far one.
+    #[test]
+    fn the_merged_cloud_is_the_more_opaque_of_the_two_with_its_range() {
+        let far = (halves(&[0.0, 1.0, 0.5, 0.5]), halves(&[2000.0; 4]));
+        let near = (halves(&[1.0, 0.25, 0.5, 0.0]), halves(&[100.0; 4]));
+        let (mut opacity, mut range) = (vec![0xAAu8; 8], vec![0xAAu8; 8]);
+        merge_cloud_row(
+            (&far.0, &far.1),
+            (&near.0, &near.1),
+            &mut opacity,
+            &mut range,
+        );
+        assert_eq!(opacity, halves(&[1.0, 1.0, 0.5, 0.5]));
+        assert_eq!(range, halves(&[100.0, 2000.0, 2000.0, 2000.0]));
+    }
+
+    /// An opacity that is no number, or below nothing, is no cloud: it
+    /// neither wins the pixel nor goes out.
+    #[test]
+    fn an_opacity_that_is_not_one_is_no_cloud() {
+        let far = (halves(&[0.25, f32::NAN]), halves(&[2000.0; 2]));
+        let near = (halves(&[f32::NAN, -1.0]), halves(&[100.0; 2]));
+        let (mut opacity, mut range) = (vec![0u8; 4], vec![0u8; 4]);
+        merge_cloud_row(
+            (&far.0, &far.1),
+            (&near.0, &near.1),
+            &mut opacity,
+            &mut range,
+        );
+        assert_eq!(opacity, halves(&[0.25, 0.0]));
+        assert_eq!(range, halves(&[2000.0, 2000.0]));
     }
 }

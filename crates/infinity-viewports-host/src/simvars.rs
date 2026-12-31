@@ -156,6 +156,12 @@ impl AircraftFeed {
         self.error.as_deref()
     }
 
+    /// The pose from the reading as it is. `PLANE ALTITUDE` goes in as the
+    /// ellipsoid height [`aircraft_pose`] wants, with no geoid, so this is
+    /// off vertically by the local undulation (27 m high at Austin, 46 m low
+    /// at Heathrow). Good for a test host that tunes its camera in place; a
+    /// consumer that ships a camera station builds the pose from
+    /// [`Self::sample`] with the undulation added.
     pub fn pose(&self) -> AircraftPose {
         let (Some(sample), Some(seen)) = (&self.sample, self.seen) else {
             return AircraftPose::absent();

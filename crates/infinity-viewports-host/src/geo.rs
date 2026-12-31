@@ -7,6 +7,15 @@ const WGS84_A: f64 = 6_378_137.0;
 const WGS84_F: f64 = 1.0 / 298.257223563;
 const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
 
+/// The aircraft's pose in standard ECEF.
+///
+/// `alt_m` is the height above the WGS84 ELLIPSOID, which is what the sim's
+/// world is measured from. `PLANE ALTITUDE` is above mean sea level and
+/// differs from it by the geoid undulation: -107 to +86 m, and a different
+/// number at every airport. A caller holding that altitude adds the
+/// undulation first, or the pose is that far off vertically and a camera
+/// mounted on it goes underground wherever the geoid is high. The manager
+/// does (`infinity-manager-v4`, `crates/flir/src/geoid.rs`).
 pub fn aircraft_pose(
     lat_deg: f64,
     lon_deg: f64,

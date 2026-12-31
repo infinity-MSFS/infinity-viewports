@@ -1079,18 +1079,18 @@ fn the_hooks_follow_a_view_through_its_life_and_leave_the_device_alone() {
             assert_eq!(depths_in_use(&capturer), 2);
 
             // The GPU falls behind: the renderer records five frames it
-            // has not run. The two before them go out as they come due;
+            // has not run. The one before them goes out as it comes due;
             // then nothing does, rather than whatever the buffers held, and
             // the oldest of the five is given up when its buffers are
             // needed again. Caught up, the newest it has run goes out.
             let lag = capturer.stream_lag();
             let held = sim.fall_behind();
-            assert_eq!(sim.render(2), 2, "frames the GPU has run still go out");
-            assert_eq!(sim.render(3), 0, "a frame the GPU has not run went out");
-            assert_eq!(lag_since(&lag), (6, 1));
+            assert_eq!(sim.render(1), 1, "a frame the GPU has run still goes out");
+            assert_eq!(sim.render(4), 0, "a frame the GPU has not run went out");
+            assert_eq!(lag_since(&lag), (10, 1));
             sim.catch_up(held);
             assert_eq!(sim.render(3), 3, "nothing went out after the GPU caught up");
-            assert_eq!(lag_since(&lag), (6, 1));
+            assert_eq!(lag_since(&lag), (10, 1));
             assert_eq!(redirects_since(&before), (28, 28, 0, 0));
 
             // A layer scan with no stream, woken the same way: every

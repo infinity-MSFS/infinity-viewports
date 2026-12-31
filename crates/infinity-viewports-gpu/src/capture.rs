@@ -19,6 +19,7 @@
 //!
 //! [`tick`] runs once per frame and also drives [`crate::stream`].
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
@@ -633,6 +634,23 @@ fn resolve_path(path: &str, ext: &str) -> std::path::PathBuf {
     out
 }
 
+thread_local! {
+    /// Set while this thread is inside a barrier of ours ([`barrier`]).
+    static OWN_BARRIER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// True while this thread is recording a barrier of ours and not the sim's.
+///
+/// The command list's `ResourceBarrier` is hooked, so [`barrier`] comes back
+/// in through `crate::hook`'s barrier hook, and the second barrier of a copy
+/// (back to the readable state the texture was in) looks there like the sim
+/// making that texture readable a second time. Found 31 Dec 2026 in the live
+/// sim: that extra sighting stepped the stream's cloud group one texture
+/// ahead, so the cloud range was taken in 10 frames of 7,000.
+pub(crate) fn own_barrier() -> bool {
+    OWN_BARRIER.with(|own| own.get())
+}
+
 /// Record a transition barrier of `subresource` (or
 /// `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`) and reclaim the resource
 /// reference it clones.
@@ -655,7 +673,9 @@ pub(crate) unsafe fn barrier(
             }),
         },
     };
+    let outer = OWN_BARRIER.with(|own| own.replace(true));
     unsafe { list.ResourceBarrier(std::slice::from_ref(&b)) };
+    OWN_BARRIER.with(|own| own.set(outer));
     // Reclaim the cloned ref so the resource's ref-count stays balanced.
     let t = unsafe { ManuallyDrop::into_inner(b.Anonymous.Transition) };
     drop(ManuallyDrop::into_inner(t.pResource));
